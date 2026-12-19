@@ -1,3 +1,6 @@
+=== Ask the Dev
+- https://share.gemini.google/SUxh48MBbjlI
+
 ThawLine Backend API & JSON Contract (us-east-1 — LIVE)
 
 === 1. LIVE ENDPOINTS (GET, no body/auth needed) ===
