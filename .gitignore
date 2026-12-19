@@ -1,0 +1,21 @@
+# AWS SAM build artifacts
+.aws-sam/
+
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+npm-debug.log*
+
+# Environment & credentials (never commit secrets)
+.env
+.env.*
+*.pem
+*.key
+
+# OS / Editor clutter
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

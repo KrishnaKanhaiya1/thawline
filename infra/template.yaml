@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ThawLine - 3D Himalayan Winter Road Sun-Shadow & Safe-Departure Engine
+
+Parameters:
+  FrontendOrigin:
+    Type: String
+    Default: "*" # Lock to your CloudFront/Vercel domain before Sunday 1:30 PM audit
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - arm64
+    Timeout: 15
+    MemorySize: 256
+    Environment:
+      Variables:
+        ARTIFACTS_BUCKET: !Ref ThawLineArtifactsBucket
+        CACHE_TABLE: !Ref ThawLineCacheTable
+        ELEVATION_BUCKET: elevation-tiles-prod
+
+Resources:
+  # 1. Private S3 Bucket (Artifacts + Public Pre-baked JSONs served via CloudFront OAC)
+  ThawLineArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "thawline-artifacts-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, HEAD]
+            AllowedOrigins: [!Ref FrontendOrigin]
+            MaxAge: 3600
+
+  # 2. DynamoDB Cache Table (On-Demand = $0 Free Tier)
+  ThawLineCacheTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ThawLineCache
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: corridorId
+          AttributeType: S
+        - AttributeName: date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: corridorId
+          KeyType: HASH
+        - AttributeName: date
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # 3. HorizonBuilderLambda (1024 MB / 60s for Float32Array stitching)
+  HorizonBuilderLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/horizon-builder/
+      Handler: index.handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref ThawLineArtifactsBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: "arn:aws:s3:::elevation-tiles-prod/*"
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - index.ts
+
+  # 4. Step Functions Inline Map (Parallel build across all 3 corridors)
+  BuildCorridorsStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: BuildCorridorsStateMachine
+      Type: STANDARD
+      Definition:
+        Comment: "Parallel horizon builder for Himalayan corridors"
+        StartAt: BuildAllCorridors
+        States:
+          BuildAllCorridors:
+            Type: Map
+            MaxConcurrency: 3
+            ItemProcessor:
+              ProcessorConfig:
+                Mode: INLINE
+              StartAt: InvokeHorizonBuilder
+              States:
+                InvokeHorizonBuilder:
+                  Type: Task
+                  Resource: !GetAtt HorizonBuilderLambda.Arn
+                  Retry:
+                    - ErrorEquals: ["Lambda.ServiceException", "Lambda.AWSLambdaException"]
+                      IntervalSeconds: 2
+                      MaxAttempts: 2
+                      BackoffRate: 2
+                  End: true
+            End: true
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref HorizonBuilderLambda
+
+  # 5. DailyBakeLambda (Triggered at 04:00 AM IST = 22:30 UTC)
+  DailyBakeLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/daily-bake/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 30
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ThawLineArtifactsBucket
+        - DynamoDBWritePolicy:
+            TableName: !Ref ThawLineCacheTable
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - index.ts
+
+  # EventBridge Scheduler Role + Schedule
+  DailyBakeSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeDailyBakeLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DailyBakeLambda.Arn
+
+  DailyBakeSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: ThawLine-Daily-0400-IST
+      Description: "Bakes daily <50KB corridor sun-shadow JSONs at 04:00 AM IST"
+      ScheduleExpression: "cron(30 22 * * ? *)"
+      ScheduleExpressionTimezone: "UTC"
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt DailyBakeLambda.Arn
+        RoleArn: !GetAtt DailyBakeSchedulerRole.Arn
+
+  # 6. HTTP API Gateway + DateQueryLambda
+  ThawLineHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendOrigin
+        AllowMethods:
+          - GET
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+        MaxAge: 600
+
+  DateQueryLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/date-query/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 15
+      Events:
+        GetCorridorByDate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThawLineHttpApi
+            Path: /corridor/{id}
+            Method: GET
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ThawLineArtifactsBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ThawLineCacheTable
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - index.ts
+
+  # 7. CloudFront Distribution with Origin Access Control (OAC)
+  ThawLineCloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: ThawLine-S3-OAC
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  ThawLineDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        Origins:
+          - Id: S3ArtifactsOrigin
+            DomainName: !GetAtt ThawLineArtifactsBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt ThawLineCloudFrontOAC.Id
+            S3OriginConfig: {}
+        DefaultCacheBehavior:
+          TargetOriginId: S3ArtifactsOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # AWS Managed CachingOptimized Policy
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          # AWS Managed CORS-S3Origin Response Headers Policy
+          ResponseHeadersPolicyId: 60669652-455b-4ae9-85a4-c4c02393f86c
+
+  # Bucket Policy allowing ONLY this CloudFront distribution to read /public/*
+  ThawLineBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ThawLineArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadPublic
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${ThawLineArtifactsBucket.Arn}/public/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${ThawLineDistribution}"
+
+Outputs:
+  ApiUrl:
+    Description: "HTTP API Gateway endpoint"
+    Value: !Sub "https://${ThawLineHttpApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  CloudFrontUrl:
+    Description: "CloudFront Edge URL for /public/* JSONs"
+    Value: !Sub "https://${ThawLineDistribution.DomainName}"
+  ArtifactsBucketName:
+    Value: !Ref ThawLineArtifactsBucket
+  StateMachineArn:
+    Value: !Ref BuildCorridorsStateMachine
