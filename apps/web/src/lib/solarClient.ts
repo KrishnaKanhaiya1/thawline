@@ -46,6 +46,107 @@ export function getSunriseIstMinutes(dateIso: string, lat: number, lon: number):
   return ist.getUTCHours() * 60 + ist.getUTCMinutes();
 }
 
+/**
+ * Single pure slot-index resolver shared across GeoJSON route coloring,
+ * dock shade counters, and drive simulations (Math.floor prevents premature flips).
+ */
+export function getSlotIndexForMinutes(timeSlots: string[], minutes: number): number {
+  if (timeSlots.length === 0) return 0;
+  const startMin = parseTimeToMinutes(timeSlots[0]!);
+  const stepMin =
+    timeSlots.length > 1 ? Math.max(1, parseTimeToMinutes(timeSlots[1]!) - startMin) : 10;
+  const rawIdx = Math.floor((minutes - startMin + 0.0001) / stepMin);
+  return Math.max(0, Math.min(timeSlots.length - 1, rawIdx));
+}
+
+export function isPointSunlitAtSlot(point: CorridorPoint, slotIndex: number): boolean {
+  return point.sunlitMask[slotIndex] === '1';
+}
+
+export function isPointSunlitAtMinutes(
+  point: CorridorPoint,
+  timeSlots: string[],
+  minutes: number,
+): boolean {
+  return isPointSunlitAtSlot(point, getSlotIndexForMinutes(timeSlots, minutes));
+}
+
+export function computePointMorningShadeHours(
+  point: CorridorPoint,
+  timeSlots: string[],
+): number {
+  if (typeof point.morningShadeHours === 'number') return point.morningShadeHours;
+  const startMin = parseTimeToMinutes(timeSlots[0] ?? '06:00');
+  const endMin = parseTimeToMinutes(timeSlots[timeSlots.length - 1] ?? '16:30');
+  if (!point.firstSun) return (endMin - startMin) / 60;
+  return Math.max(0, (parseTimeToMinutes(point.firstSun) - startMin) / 60);
+}
+
+export interface EncounterSummary {
+  icyCount: number;
+  clearableIcyCount: number;
+  permanentShadeIcyCount: number;
+  shadedCount: number;
+  firstIntercept: {
+    km: number;
+    arriveMin: number;
+    clearsAt: string | null;
+    pointIndex: number;
+  } | null;
+}
+
+/**
+ * Single source-of-truth drive encounter simulator shared by:
+ * - HeroDirective Before/After comparison strip
+ * - PhoneCardModal summary
+ * - Test Drive simulator
+ * Guarantee: departing at `recommendedDepartureMin` yields `clearableIcyCount === 0`!
+ */
+export function simulateDepartureEncounter(
+  payload: CorridorPayload,
+  departMin: number,
+  speedKmh: number,
+): EncounterSummary {
+  const safeSpeed = Math.max(5, speedKmh);
+  let icyCount = 0;
+  let clearableIcyCount = 0;
+  let permanentShadeIcyCount = 0;
+  let shadedCount = 0;
+  let firstIntercept: EncounterSummary['firstIntercept'] = null;
+
+  for (const pt of payload.points) {
+    const arriveMin = departMin + (pt.km / safeSpeed) * 60;
+    const isPermanent = pt.firstSun === null;
+    const firstSunMin = pt.firstSun ? parseTimeToMinutes(pt.firstSun) : Infinity;
+
+    // A bend is shaded upon arrival if it never gets sun OR we arrive strictly before firstSunMin.
+    const slot = getSlotIndexForMinutes(payload.timeSlots, arriveMin);
+    const sunlit = !isPermanent && (arriveMin >= firstSunMin || isPointSunlitAtSlot(pt, slot));
+
+    if (!sunlit) {
+      shadedCount++;
+      if (pt.freezeRisk) {
+        icyCount++;
+        if (isPermanent) {
+          permanentShadeIcyCount++;
+        } else {
+          clearableIcyCount++;
+        }
+        if (!firstIntercept) {
+          firstIntercept = {
+            km: pt.km,
+            arriveMin: Math.round(arriveMin),
+            clearsAt: pt.firstSun,
+            pointIndex: pt.index,
+          };
+        }
+      }
+    }
+  }
+
+  return { icyCount, clearableIcyCount, permanentShadeIcyCount, shadedCount, firstIntercept };
+}
+
 export interface SpeedOptimizationResult {
   recommendedDepartureMin: number | null;
   recommendedDeparture24: string | null;
@@ -57,6 +158,11 @@ export interface SpeedOptimizationResult {
   alwaysShadedCount: number;
 }
 
+/**
+ * Uses Math.ceil across every clearable freeze-risk point so departing at
+ * `recommendedDepartureMin` guarantees arriving >= firstSunMin at EVERY clearable bend
+ * (including KM 0) across all 3 corridors and all 4 speeds.
+ */
 export function computeDepartureForSpeed(
   payload: CorridorPayload,
   speedKmh: number,
@@ -70,9 +176,6 @@ export function computeDepartureForSpeed(
   for (const pt of payload.points) {
     if (pt.firstSun === null) {
       alwaysShadedCount++;
-      if (pt.freezeRisk && controllingPointIndex === null) {
-        controllingPointIndex = pt.index;
-      }
       continue;
     }
     const firstSunMin = parseTimeToMinutes(pt.firstSun);
@@ -82,7 +185,7 @@ export function computeDepartureForSpeed(
     if (!pt.freezeRisk) continue;
 
     const travelMin = (pt.km / safeSpeed) * 60;
-    const candidateMin = Math.round(firstSunMin - travelMin);
+    const candidateMin = Math.ceil(firstSunMin - travelMin);
     if (maxDepartureMin === null || candidateMin > maxDepartureMin) {
       maxDepartureMin = candidateMin;
       controllingPointIndex = pt.index;
@@ -105,57 +208,26 @@ export function computeDepartureForSpeed(
   };
 }
 
-export function getSlotIndexForMinutes(timeSlots: string[], minutes: number): number {
-  if (timeSlots.length === 0) return 0;
-  const startMin = parseTimeToMinutes(timeSlots[0]!);
-  const stepMin =
-    timeSlots.length > 1
-      ? Math.max(1, parseTimeToMinutes(timeSlots[1]!) - startMin)
-      : 10;
-  const rawIdx = Math.round((minutes - startMin) / stepMin);
-  return Math.max(0, Math.min(timeSlots.length - 1, rawIdx));
+/** Smart morning split clock when switching corridors so bends glow Ice-Blue -> Solar-Gold */
+export function computeSmartOpeningMinutes(payload: CorridorPayload, speedKmh: number): number {
+  const opt = computeDepartureForSpeed(payload, speedKmh);
+  if (payload.weather.frostRisk === 'LOW' || opt.recommendedDepartureMin === null) {
+    return 8 * 60 + 30;
+  }
+  return Math.max(420, Math.min(540, opt.recommendedDepartureMin - 45));
 }
 
-export function isPointSunlitAtMinutes(
-  point: CorridorPoint,
-  timeSlots: string[],
-  minutes: number,
-): boolean {
-  const idx = getSlotIndexForMinutes(timeSlots, minutes);
-  return point.sunlitMask[idx] === '1';
-}
-
-export function computePointMorningShadeHours(
-  point: CorridorPoint,
-  timeSlots: string[],
-): number {
-  if (typeof point.morningShadeHours === 'number') return point.morningShadeHours;
-  const startMin = parseTimeToMinutes(timeSlots[0] ?? '06:00');
-  const endMin = parseTimeToMinutes(timeSlots[timeSlots.length - 1] ?? '16:30');
-  if (!point.firstSun) return (endMin - startMin) / 60;
-  return Math.max(0, (parseTimeToMinutes(point.firstSun) - startMin) / 60);
-}
-
-/**
- * Simulates a real drive starting at `departMin` and counts how many road points
- * are still in shade (or icy shade when freeze risk is active) as the car arrives.
- */
-export function simulateShadedBendsForDeparture(
-  payload: CorridorPayload,
-  departMin: number,
-  speedKmh: number,
-): { icyCount: number; shadedCount: number } {
-  const safeSpeed = Math.max(5, speedKmh);
-  let icyCount = 0;
-  let shadedCount = 0;
-
+export function countShadedAtSlot(payload: CorridorPayload, slotIndex: number): {
+  inShadeCount: number;
+  clearableShadedCount: number;
+} {
+  let inShadeCount = 0;
+  let clearableShadedCount = 0;
   for (const pt of payload.points) {
-    const arriveMin = departMin + (pt.km / safeSpeed) * 60;
-    const slot = getSlotIndexForMinutes(payload.timeSlots, arriveMin);
-    if (pt.sunlitMask[slot] !== '1') {
-      shadedCount++;
-      if (pt.freezeRisk) icyCount++;
+    if (!isPointSunlitAtSlot(pt, slotIndex)) {
+      inShadeCount++;
+      if (pt.firstSun !== null) clearableShadedCount++;
     }
   }
-  return { icyCount, shadedCount };
+  return { inShadeCount, clearableShadedCount };
 }

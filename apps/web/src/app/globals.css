@@ -244,6 +244,42 @@ body {
   background: linear-gradient(to bottom, rgba(255, 176, 32, 0.85), rgba(255, 176, 32, 0.1));
 }
 
+/* Intro emblem stroke-dashoffset choreography */
+@keyframes intro-draw {
+  from {
+    stroke-dashoffset: 120;
+    opacity: 0.25;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+.intro-draw-arc {
+  stroke-dasharray: 120;
+  stroke-dashoffset: 120;
+  animation: intro-draw 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0.1s forwards;
+}
+
+.intro-draw-peak {
+  stroke-dasharray: 120;
+  stroke-dashoffset: 120;
+  animation: intro-draw 1.05s cubic-bezier(0.22, 1, 0.36, 1) 0.32s forwards;
+}
+
+.intro-draw-peak-2 {
+  stroke-dasharray: 120;
+  stroke-dashoffset: 120;
+  animation: intro-draw 1.0s cubic-bezier(0.22, 1, 0.36, 1) 0.56s forwards;
+}
+
+.intro-draw-base {
+  stroke-dasharray: 120;
+  stroke-dashoffset: 120;
+  animation: intro-draw 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.72s forwards;
+}
+
 /* Vivid white/gold beacon vehicle puck for Test Drive */
 .tl-vehicle {
   position: relative;
@@ -252,33 +288,69 @@ body {
   pointer-events: none;
 }
 
+.tl-vehicle-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 2px solid #ffb020;
+  box-shadow: 0 0 18px rgba(255, 176, 32, 0.75);
+  animation: alpine-pulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.tl-vehicle.icy .tl-vehicle-ring {
+  border-color: #38d4ff;
+  box-shadow: 0 0 20px rgba(56, 212, 255, 0.9);
+}
+
 .tl-vehicle-glow {
   position: absolute;
   inset: 0;
   border-radius: 9999px;
-  background: radial-gradient(circle, rgba(255, 224, 150, 0.85) 0%, rgba(255, 176, 32, 0) 70%);
+  background: radial-gradient(circle, rgba(255, 224, 150, 0.88) 0%, rgba(255, 176, 32, 0) 72%);
 }
 
 .tl-vehicle.icy .tl-vehicle-glow {
-  background: radial-gradient(circle, rgba(56, 212, 255, 0.9) 0%, rgba(14, 165, 233, 0) 72%);
+  background: radial-gradient(circle, rgba(56, 212, 255, 0.92) 0%, rgba(14, 165, 233, 0) 72%);
 }
 
 .tl-vehicle-puck {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   border-radius: 9999px;
   transform: translate(-50%, -50%);
   background: #ffffff;
-  border: 2.5px solid #ffb020;
-  box-shadow: 0 0 20px rgba(255, 176, 32, 0.95);
+  border: 3px solid #ffb020;
+  box-shadow: 0 0 22px rgba(255, 176, 32, 1);
 }
 
 .tl-vehicle.icy .tl-vehicle-puck {
   border-color: #38d4ff;
-  box-shadow: 0 0 22px rgba(56, 212, 255, 1);
+  box-shadow: 0 0 24px rgba(56, 212, 255, 1);
+}
+
+.tl-vehicle-badge {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 3px 9px;
+  border-radius: 9999px;
+  background: rgba(11, 18, 30, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  font-family: var(--font-jetbrains-mono), monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+  white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(4, 9, 18, 0.55);
 }
 
 /* Clean high-contrast range scrubber */

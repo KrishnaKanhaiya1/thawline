@@ -291,6 +291,10 @@ export function RidgeShadowCard({
                   : `Blocked by ${compass} ridge`}
             </span>
           </div>
+
+          <p className="mt-2 text-center text-[12px] text-slate-400">
+            30 m DEM · excludes trees &amp; road cuttings
+          </p>
         </div>
       )}
     </aside>

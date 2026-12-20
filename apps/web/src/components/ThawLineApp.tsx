@@ -8,8 +8,11 @@ import { fetchCorridorData, prefetchCorridor, readCachedCorridor } from '@/lib/a
 import type { CorridorFetchResult, CorridorPoint } from '@/lib/schema';
 import {
   computeDepartureForSpeed,
+  computeSmartOpeningMinutes,
+  countShadedAtSlot,
   getSlotIndexForMinutes,
   getSunriseIstMinutes,
+  isPointSunlitAtSlot,
 } from '@/lib/solarClient';
 import {
   computeClientHorizonFromTerrarium,
@@ -25,6 +28,7 @@ import { TimelineDock } from './TimelineDock';
 import { HairpinInspector } from './HairpinInspector';
 import { AwsProofModal } from './AwsProofModal';
 import { PhoneCardModal } from './PhoneCardModal';
+import { AlpineIntroOverlay } from './AlpineIntroOverlay';
 
 interface DriveIntercept {
   km: number;
@@ -50,6 +54,8 @@ const INITIAL_DRIVE: DriveSession = {
   currentlyIcy: false,
 };
 
+const EARLY_DEMO_MIN = 6 * 60 + 40;
+
 function isCorridorId(val: string | null): val is CorridorId {
   return val === 'manali-atal-tunnel' || val === 'kufri-narkanda' || val === 'tangmarg-gulmarg';
 }
@@ -59,10 +65,13 @@ export function ThawLineApp() {
   const [selectedDate, setSelectedDate] = useState<string>(() => todayIstIso());
   const [speedKmh, setSpeedKmh] = useState<number>(35);
 
-  // Atomic corridor state so Hero, Ridge Shadow, Markers, and Route NEVER mismatch for even 1 frame
   const [activeCorridor, setActiveCorridor] = useState<CorridorFetchResult | null>(null);
   const [fetchingDate, setFetchingDate] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [introKey, setIntroKey] = useState<number>(0);
+  const [showIntro, setShowIntro] = useState<boolean>(true);
+  const [mapReady, setMapReady] = useState<boolean>(false);
 
   const [currentMinutes, setCurrentMinutes] = useState<number>(8 * 60 + 30);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -83,6 +92,7 @@ export function ThawLineApp() {
   const playRafRef = useRef<number | null>(null);
   const driveRafRef = useRef<number | null>(null);
   const reqTokenRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Hydrate URL share params (?corridor=...&date=...&speed=...) once on mount
   useEffect(() => {
@@ -105,9 +115,12 @@ export function ThawLineApp() {
       cancelAnimationFrame(driveRafRef.current);
       driveRafRef.current = null;
     }
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
   }, []);
 
-  // Cache-first corridor loader (ZERO blank black flash on switch!)
   const loadCorridor = useCallback(
     async (id: CorridorId, dateIso: string) => {
       stopLoops();
@@ -120,7 +133,10 @@ export function ThawLineApp() {
       const cached = readCachedCorridor(id, dateIso);
       if (cached) {
         setActiveCorridor(cached);
-        setSpeedKmh(Math.round(cached.payload.recommendation.speedKmh));
+        const spd = Math.round(cached.payload.recommendation.speedKmh);
+        setSpeedKmh(spd);
+        // Smart morning shadow split so every corridor opens dramatically Ice-Blue -> Solar-Gold
+        setCurrentMinutes(computeSmartOpeningMinutes(cached.payload, spd));
         setFetchingDate(false);
       } else {
         setFetchingDate(true);
@@ -131,7 +147,9 @@ export function ThawLineApp() {
         if (reqTokenRef.current !== token) return;
         setActiveCorridor(fresh);
         if (!cached) {
-          setSpeedKmh(Math.round(fresh.payload.recommendation.speedKmh));
+          const spd = Math.round(fresh.payload.recommendation.speedKmh);
+          setSpeedKmh(spd);
+          setCurrentMinutes(computeSmartOpeningMinutes(fresh.payload, spd));
         }
       } catch (e) {
         if (reqTokenRef.current !== token) return;
@@ -147,7 +165,7 @@ export function ThawLineApp() {
     [stopLoops],
   );
 
-  // Load active corridor + quietly prefetch the other 2 corridors immediately
+  // Load active corridor + silently prefetch the other 2 corridors immediately
   useEffect(() => {
     void loadCorridor(corridorId, selectedDate);
     for (const c of CORRIDOR_LIST) {
@@ -157,7 +175,13 @@ export function ThawLineApp() {
     }
   }, [corridorId, selectedDate, loadCorridor]);
 
-  // Only show data belonging strictly to the currently selected corridorId
+  // Auto-dismiss transient error toast after 3.5s
+  useEffect(() => {
+    if (!error) return;
+    const t = setTimeout(() => setError(null), 3500);
+    return () => clearTimeout(t);
+  }, [error]);
+
   const meta = CORRIDOR_META_MAP[corridorId];
   const payload = activeCorridor?.payload.corridorId === corridorId ? activeCorridor.payload : null;
   const telemetry =
@@ -187,7 +211,6 @@ export function ThawLineApp() {
     pipPoint && bottleneckPoint && pipPoint.index === bottleneckPoint.index,
   );
 
-  // Load real 72-bearing mountain skyline profile
   useEffect(() => {
     if (!payload || !pipPoint) {
       setHorizon(null);
@@ -219,6 +242,11 @@ export function ThawLineApp() {
   const slotIndex = useMemo(
     () => (payload ? getSlotIndexForMinutes(payload.timeSlots, currentMinutes) : 0),
     [payload, currentMinutes],
+  );
+
+  const currentClearableShadedCount = useMemo(
+    () => (payload ? countShadedAtSlot(payload, slotIndex).clearableShadedCount : 0),
+    [payload, slotIndex],
   );
 
   const sunriseMin = useMemo(() => {
@@ -299,7 +327,13 @@ export function ThawLineApp() {
         const veh = interpolateCorridorAtKm(payload.points, km);
         const slot = getSlotIndexForMinutes(payload.timeSlots, clockMin);
         const nearPt = payload.points[Math.min(payload.points.length - 1, veh.pointIndex)];
-        const isIcyHere = Boolean(nearPt && nearPt.freezeRisk && nearPt.sunlitMask[slot] !== '1');
+        const isPermanent = nearPt?.firstSun === null;
+        const firstSunMin = nearPt?.firstSun ? parseTimeToMinutes(nearPt.firstSun) : Infinity;
+        const sunlitHere =
+          Boolean(nearPt) &&
+          !isPermanent &&
+          (clockMin >= firstSunMin || isPointSunlitAtSlot(nearPt!, slot));
+        const isIcyHere = Boolean(nearPt && nearPt.freezeRisk && !sunlitHere);
 
         if (!firstIntercept && isIcyHere && nearPt) {
           firstIntercept = {
@@ -371,6 +405,7 @@ export function ThawLineApp() {
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
+      if (showIntro) return;
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (ev.code === 'Space') {
@@ -388,14 +423,14 @@ export function ThawLineApp() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drive.active, stopLoops]);
+  }, [showIntro, drive.active, stopLoops]);
 
   const leaveMin = optimization?.recommendedDepartureMin ?? null;
   const leave12 = optimization?.recommendedDeparture12 ?? null;
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-[#132238]">
-      {/* Full-bleed Alpine Cinema 3D Mountain Map */}
+    <main className="relative h-screen w-screen overflow-hidden bg-[#090D14]">
+      {/* Live preloading 3D map underneath intro */}
       <MountainMap
         meta={meta}
         payload={payload}
@@ -409,6 +444,7 @@ export function ThawLineApp() {
         flyTarget={flyTarget}
         driveVehicle={drive.vehicle}
         driveIsIcy={drive.currentlyIcy}
+        onMapReadyChange={setMapReady}
       />
 
       {/* Surface 1: Top-Left Decision Card */}
@@ -432,14 +468,19 @@ export function ThawLineApp() {
         optimization={optimization}
         bottleneckPoint={bottleneckPoint}
         currentMinutes={currentMinutes}
+        currentClearableShadedCount={currentClearableShadedCount}
         fetchingDate={fetchingDate}
         onOpenPhoneCard={() => setPhoneCardOpen(true)}
         onOpenProof={() => setProofOpen(true)}
         onInspectBottleneck={handleInspectBottleneck}
+        onReplayIntro={() => {
+          setIntroKey((k) => k + 1);
+          setShowIntro(true);
+        }}
       />
 
-      {/* Surface 2: Right Rail (Ridge Shadow Check + Bend Inspector cleanly bounded >=16px above dock) */}
-      <div className="pointer-events-none fixed bottom-[162px] right-4 top-4 z-30 hidden w-[288px] flex-col gap-2.5 sm:right-6 sm:top-5 sm:flex">
+      {/* Surface 2: Right Rail (Ridge Shadow Check + Bend Inspector cleanly >= 16px above dock) */}
+      <div className="pointer-events-none fixed bottom-[178px] right-4 top-4 z-30 hidden w-[288px] flex-col gap-2.5 sm:right-6 sm:top-5 sm:flex">
         <RidgeShadowCard
           point={pipPoint}
           dateIso={selectedDate}
@@ -462,7 +503,7 @@ export function ThawLineApp() {
         />
       </div>
 
-      {/* Mobile Bend Inspector drawer */}
+      {/* Mobile Bend Inspector */}
       <div className="sm:hidden">
         <HairpinInspector
           point={selectedPoint}
@@ -477,8 +518,8 @@ export function ThawLineApp() {
         />
       </div>
 
-      {/* Test Drive Live Intercept / Confirmation Banner (16px+ clear above dock) */}
-      <div className="pointer-events-none fixed bottom-[238px] left-0 right-0 z-30 flex justify-center px-3 sm:bottom-[162px]">
+      {/* Test Drive Banner (anchored cleanly above dock) */}
+      <div className="pointer-events-none fixed bottom-[238px] left-0 right-0 z-30 flex justify-center px-3 sm:bottom-[170px]">
         <AnimatePresence>
           {(drive.intercept || drive.completedClean) && (
             <motion.div
@@ -487,7 +528,7 @@ export function ThawLineApp() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.98 }}
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-              className={`alpine-glass pointer-events-auto flex max-w-[min(760px,calc(100vw-24px))] flex-wrap items-center justify-center gap-3 rounded-2xl border px-4 py-2.5 text-[13px] sm:rounded-full ${
+              className={`alpine-glass pointer-events-auto flex max-w-[min(780px,calc(100vw-24px))] flex-wrap items-center justify-center gap-3 rounded-2xl border px-4 py-2.5 text-[13px] sm:rounded-full ${
                 drive.intercept && drive.intercept.clearsAt !== null
                   ? 'border-ice/55'
                   : 'border-sun/55'
@@ -495,16 +536,25 @@ export function ThawLineApp() {
             >
               {drive.intercept ? (
                 drive.intercept.clearsAt === null ? (
-                  <span className="inline-flex items-center gap-2 font-medium text-amber-100">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-sun" />
-                    <span>
-                      Cleared sunlit bends · Canyon bend{' '}
-                      <span className="tabular font-mono font-semibold text-white">
-                        KM {drive.intercept.km.toFixed(1)}
-                      </span>{' '}
-                      stays shaded all day
+                  <>
+                    <span className="inline-flex items-center gap-2 font-medium text-amber-100">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-sun" />
+                      <span>
+                        Cleared sunlit bends · Canyon bend{' '}
+                        <span className="tabular font-mono font-semibold text-white">
+                          KM {drive.intercept.km.toFixed(1)}
+                        </span>{' '}
+                        stays shaded all day
+                      </span>
                     </span>
-                  </span>
+                    <button
+                      type="button"
+                      onClick={() => launchDrive(EARLY_DEMO_MIN)}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-[12px] font-semibold text-slate-950 transition hover:bg-amber-100"
+                    >
+                      Compare 06:40 AM early drive
+                    </button>
+                  </>
                 ) : (
                   <>
                     <span className="inline-flex items-center gap-1.5 font-medium text-[#E0F7FF]">
@@ -523,7 +573,7 @@ export function ThawLineApp() {
                       <button
                         type="button"
                         onClick={() => launchDrive(leaveMin)}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-[13px] font-semibold text-slate-950 transition hover:bg-amber-100"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-[12px] font-semibold text-slate-950 transition hover:bg-amber-100"
                       >
                         Test {leave12} Departure
                         <ArrowRight className="h-3.5 w-3.5" />
@@ -532,17 +582,26 @@ export function ThawLineApp() {
                   </>
                 )
               ) : (
-                <span className="inline-flex items-center gap-2 font-medium text-amber-100">
-                  <CheckCircle2 className="h-4 w-4 text-sun" />
-                  <span>0 icy bends hit · Sunlit passage confirmed</span>
-                </span>
+                <>
+                  <span className="inline-flex items-center gap-2 font-medium text-amber-100">
+                    <CheckCircle2 className="h-4 w-4 text-sun" />
+                    <span>0 icy bends hit · Sunlit passage confirmed</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => launchDrive(EARLY_DEMO_MIN)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-[12px] font-semibold text-slate-950 transition hover:bg-amber-100"
+                  >
+                    Compare 06:40 AM early drive
+                  </button>
+                </>
               )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
-      {/* Honest error fallback if uncached corridor fails */}
+      {/* Transient error toast (auto-dismisses in 3.5s) */}
       {error && !payload && (
         <div className="alpine-glass fixed left-1/2 top-6 z-40 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-ice/45 px-4 py-3 text-[13px] text-white">
           <AlertCircle className="h-4 w-4 text-ice" />
@@ -600,6 +659,16 @@ export function ThawLineApp() {
         selectedDate={selectedDate}
         speedKmh={speedKmh}
       />
+
+      {/* Flagship 6.8s Cinematic Alpine Boot Intro Overlay (preloads live map underneath!) */}
+      {showIntro && (
+        <AlpineIntroOverlay
+          key={introKey}
+          dataReady={Boolean(payload || error)}
+          mapReady={mapReady}
+          onDone={() => setShowIntro(false)}
+        />
+      )}
     </main>
   );
 }

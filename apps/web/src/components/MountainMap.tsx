@@ -11,10 +11,17 @@ import {
   getCorridorBounds,
   type InterpolatedVehicle,
 } from '@/lib/routeGeometry';
-import { getSunPositionIst, isPointSunlitAtMinutes } from '@/lib/solarClient';
-import { formatHhmm12h } from '@/lib/format';
+import { getSunPositionIst, isPointSunlitAtSlot } from '@/lib/solarClient';
+import { formatHhmm12h, formatMinutes12h } from '@/lib/format';
 
 export type CameraPreset = 'valley' | 'orbit' | '2d';
+
+interface HoverTooltip {
+  x: number;
+  y: number;
+  point: CorridorPoint;
+  sunlitNow: boolean;
+}
 
 interface MountainMapProps {
   meta: CorridorMeta;
@@ -29,6 +36,7 @@ interface MountainMapProps {
   flyTarget: { lat: number; lon: number; seq: number } | null;
   driveVehicle: InterpolatedVehicle | null;
   driveIsIcy: boolean;
+  onMapReadyChange?: (ready: boolean) => void;
 }
 
 const ESRI_SATELLITE_TILES =
@@ -36,11 +44,14 @@ const ESRI_SATELLITE_TILES =
 const TERRARIUM_DEM_TILES =
   'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 
-function responsivePadding() {
+function responsivePadding(is2d = false) {
   if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-    return { top: 240, right: 36, bottom: 165, left: 36 };
+    return { top: 240, right: 36, bottom: 168, left: 36 };
   }
-  return { top: 96, right: 320, bottom: 148, left: 380 };
+  if (is2d) {
+    return { top: 88, right: 320, bottom: 162, left: 390 };
+  }
+  return { top: 96, right: 320, bottom: 162, left: 380 };
 }
 
 function mixHex(a: [number, number, number], b: [number, number, number], t: number): string {
@@ -64,10 +75,17 @@ export function MountainMap({
   flyTarget,
   driveVehicle,
   driveIsIcy,
+  onMapReadyChange,
 }: MountainMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const [mapReady, setMapReady] = useState(false);
+
+  const [switchCurtain, setSwitchCurtain] = useState<{ visible: boolean; label: string }>({
+    visible: false,
+    label: '',
+  });
+  const [hoverTip, setHoverTip] = useState<HoverTooltip | null>(null);
 
   const bottleneckMarkerRef = useRef<Marker | null>(null);
   const bottleneckLabelMarkerRef = useRef<Marker | null>(null);
@@ -75,22 +93,32 @@ export function MountainMap({
   const vehicleMarkerRef = useRef<Marker | null>(null);
   const landmarkMarkersRef = useRef<Marker[]>([]);
   const orbitRafRef = useRef<number | null>(null);
+  const hillshadeRafRef = useRef<number | null>(null);
+  const curtainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFitCorridorRef = useRef<string | null>(null);
   const onSelectPointRef = useRef(onSelectPoint);
+  const onMapReadyRef = useRef(onMapReadyChange);
+  const payloadRef = useRef(payload);
+  const slotRef = useRef(slotIndex);
   const dashPhaseRef = useRef(0);
 
   onSelectPointRef.current = onSelectPoint;
+  onMapReadyRef.current = onMapReadyChange;
+  payloadRef.current = payload;
+  slotRef.current = slotIndex;
 
-  // Severe freeze styling deepens the Ice-Blue glow when overnight <= -3.0C (e.g. Gulmarg)
   const severeFreeze = (payload?.weather.overnightMinTempC ?? 0) <= -3.0;
 
-  // Compute sunrise CSS atmospheric wash so 06:30 -> 11:30 AM feels unmistakably alive
+  // Dynamic sunrise lighting angles
   const washLat = payload?.points[0]?.lat ?? meta.fallbackBounds[0][1];
   const washLon = payload?.points[0]?.lon ?? meta.fallbackBounds[0][0];
   const sunNow = getSunPositionIst(dateIso, currentMinutes, washLat, washLon);
   const daylightT = Math.max(0, Math.min(1, (sunNow.altitudeDeg + 4) / 28));
-  const twilightAlpha = Math.max(0, (1 - daylightT * 1.45) * 0.32);
-  const goldenAlpha = Math.max(0, Math.sin(Math.min(1, Math.max(0, (sunNow.altitudeDeg + 1) / 24)) * Math.PI) * 0.16);
+  const twilightAlpha = Math.max(0, (1 - daylightT * 1.45) * 0.28);
+  const goldenAlpha = Math.max(
+    0,
+    Math.sin(Math.min(1, Math.max(0, (sunNow.altitudeDeg + 1) / 24)) * Math.PI) * 0.14,
+  );
 
   // Initialize MapLibre GL 3D terrain engine once
   useEffect(() => {
@@ -100,6 +128,7 @@ export function MountainMap({
       container: containerRef.current,
       attributionControl: { compact: true },
       canvasContextAttributes: { antialias: true },
+      maxTileCacheSize: 512,
       maxPitch: 60,
       minZoom: 9.2,
       maxZoom: 13.4,
@@ -144,46 +173,48 @@ export function MountainMap({
           {
             id: 'background',
             type: 'background',
-            paint: { 'background-color': '#132238' },
+            paint: { 'background-color': '#090D14' },
           },
           {
             id: 'satellite-base',
             type: 'raster',
             source: 'satellite',
             paint: {
-              // Rich natural Himalayan satellite color — no washed-out dark mud
-              'raster-saturation': -0.06,
-              'raster-contrast': 0.08,
-              'raster-brightness-min': 0.05,
-              'raster-brightness-max': 0.9,
+              // Tone-mapped alpine imagery so snow never blows out at 1080p YouTube compression
+              'raster-saturation': -0.14,
+              'raster-contrast': 0.14,
+              'raster-brightness-min': 0.04,
+              'raster-brightness-max': 0.8,
               'raster-fade-duration': 200,
             },
           },
+          // REAL sun-driven dynamic hillshade anchored to compass azimuth
           {
             id: 'terrain-hillshade',
             type: 'hillshade',
             source: 'terrarium',
             paint: {
-              'hillshade-exaggeration': 0.3,
-              'hillshade-highlight-color': 'rgba(255, 244, 218, 0.22)',
-              'hillshade-shadow-color': 'rgba(12, 26, 52, 0.55)',
-              'hillshade-accent-color': 'rgba(19, 34, 56, 0.22)',
+              'hillshade-illumination-anchor': 'map',
               'hillshade-illumination-direction': 125,
+              'hillshade-exaggeration': 0.44,
+              'hillshade-highlight-color': 'rgba(255, 224, 178, 0.28)',
+              'hillshade-shadow-color': 'rgba(8, 16, 32, 0.72)',
+              'hillshade-accent-color': 'rgba(12, 22, 40, 0.30)',
             },
           },
-          // Layer 1: Dark alpine casing for crisp separation over snow
+          // Layer 1: Bolder dark obsidian casing for 720p/1080p readability
           {
             id: 'corridor-casing',
             type: 'line',
             source: 'route',
             layout: { 'line-join': 'round', 'line-cap': 'round' },
             paint: {
-              'line-color': 'rgba(8, 15, 28, 0.86)',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 8, 14, 14],
-              'line-opacity': 0.92,
+              'line-color': 'rgba(6, 10, 18, 0.90)',
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 8, 14, 12],
+              'line-opacity': 0.94,
             },
           },
-          // Layer 2: Wide luminous underglow (Color-blind safe Ice-Blue / Slate / Solar-Gold)
+          // Layer 2: Wide luminous underglow
           {
             id: 'corridor-glow',
             type: 'line',
@@ -201,12 +232,12 @@ export function MountainMap({
                 '#F59E0B',
                 '#94A3B8',
               ],
-              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 15, 14, 28],
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 16, 14, 28],
               'line-blur': 11,
-              'line-opacity': 0.48,
+              'line-opacity': 0.5,
             },
           },
-          // Layer 3: Razor-sharp semantic core line
+          // Layer 3: Bolder crisp core line (4.5–6px)
           {
             id: 'corridor-core',
             type: 'line',
@@ -224,11 +255,11 @@ export function MountainMap({
                 '#FFB020',
                 '#94A3B8',
               ],
-              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 14, 6],
-              'line-opacity': 0.98,
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4.5, 14, 6],
+              'line-opacity': 0.99,
             },
           },
-          // Layer 4: Subtle frost shimmer exclusively on ICY_SHADE stretches
+          // Layer 4: Frost shimmer overlay exclusively on ICY_SHADE stretches
           {
             id: 'corridor-icy-shimmer',
             type: 'line',
@@ -236,18 +267,18 @@ export function MountainMap({
             layout: { 'line-join': 'round', 'line-cap': 'round' },
             paint: {
               'line-color': '#E0F7FF',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 1.6, 14, 2.4],
-              'line-opacity': 0.55,
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 1.8, 14, 2.6],
+              'line-opacity': 0.52,
               'line-dasharray': [1.4, 2.8],
             },
           },
-          // Generous invisible click target dots for Bend Inspector
+          // Generous click/hover target dots for Bend Inspector & Hover Tooltip
           {
             id: 'corridor-hit-points',
             type: 'circle',
             source: 'corridorPoints',
             paint: {
-              'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 11, 14, 16],
+              'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 12, 14, 17],
               'circle-color': '#FFFFFF',
               'circle-opacity': 0,
             },
@@ -262,23 +293,37 @@ export function MountainMap({
 
       try {
         map.setSky({
-          'sky-color': '#132238',
-          'sky-horizon-blend': 0.5,
-          'horizon-color': '#2B466B',
+          'sky-color': '#090D14',
+          'sky-horizon-blend': 0.42,
+          'horizon-color': '#1F314D',
           'horizon-fog-blend': 0.65,
-          'fog-color': '#162842',
-          'fog-ground-blend': 0.25,
-          'atmosphere-blend': 0.58,
+          'fog-color': '#0E1624',
+          'fog-ground-blend': 0.22,
+          'atmosphere-blend': 0.5,
         });
       } catch {
         // Ignore on drivers without sky shader support
       }
 
-      map.on('mouseenter', 'corridor-hit-points', () => {
+      map.on('mousemove', 'corridor-hit-points', (ev) => {
         map.getCanvas().style.cursor = 'pointer';
+        const idx = ev.features?.[0]?.properties?.index;
+        const p = payloadRef.current;
+        if (typeof idx === 'number' && p) {
+          const pt = p.points.find((item) => item.index === idx);
+          if (pt) {
+            setHoverTip({
+              x: ev.point.x,
+              y: ev.point.y,
+              point: pt,
+              sunlitNow: isPointSunlitAtSlot(pt, slotRef.current),
+            });
+          }
+        }
       });
       map.on('mouseleave', 'corridor-hit-points', () => {
         map.getCanvas().style.cursor = '';
+        setHoverTip(null);
       });
       map.on('click', 'corridor-hit-points', (ev) => {
         const idx = ev.features?.[0]?.properties?.index;
@@ -288,6 +333,7 @@ export function MountainMap({
       });
 
       setMapReady(true);
+      onMapReadyRef.current?.(true);
     });
 
     // Subtle shimmer pulse on icy shaded stretches
@@ -297,7 +343,7 @@ export function MountainMap({
       if (mapRef.current && ts - lastPulse > 140) {
         lastPulse = ts;
         dashPhaseRef.current = (dashPhaseRef.current + 0.14) % 1;
-        const opacity = 0.28 + Math.sin(dashPhaseRef.current * Math.PI * 2) * 0.28;
+        const opacity = 0.28 + Math.sin(dashPhaseRef.current * Math.PI * 2) * 0.26;
         try {
           if (map.getLayer('corridor-icy-shimmer')) {
             map.setPaintProperty('corridor-icy-shimmer', 'line-opacity', opacity);
@@ -313,7 +359,9 @@ export function MountainMap({
     return () => {
       cancelAnimationFrame(pulseRaf);
       if (orbitRafRef.current !== null) cancelAnimationFrame(orbitRafRef.current);
+      if (hillshadeRafRef.current !== null) cancelAnimationFrame(hillshadeRafRef.current);
       setMapReady(false);
+      onMapReadyRef.current?.(false);
       map.remove();
       mapRef.current = null;
     };
@@ -339,7 +387,6 @@ export function MountainMap({
       ptsSrc.setData(buildPointFeatureCollection(payload.points));
     }
 
-    // Deepen halo for extreme cold (<= -3C like Gulmarg -6.0C)
     try {
       if (map.getLayer('corridor-glow')) {
         map.setPaintProperty('corridor-glow', 'line-color', [
@@ -353,13 +400,13 @@ export function MountainMap({
           '#F59E0B',
           '#94A3B8',
         ]);
-        map.setPaintProperty('corridor-glow', 'line-opacity', severeFreeze ? 0.66 : 0.48);
+        map.setPaintProperty('corridor-glow', 'line-opacity', severeFreeze ? 0.68 : 0.5);
         map.setPaintProperty('corridor-glow', 'line-width', [
           'interpolate',
           ['linear'],
           ['zoom'],
           10,
-          severeFreeze ? 20 : 15,
+          severeFreeze ? 20 : 16,
           14,
           severeFreeze ? 34 : 28,
         ]);
@@ -369,84 +416,123 @@ export function MountainMap({
     }
   }, [mapReady, payload, slotIndex, severeFreeze]);
 
-  // Fit bounds cleanly whenever corridor changes (eliminates Gulmarg black wedge!)
+  // Clean Corridor Switch Curtain gated by MapLibre `idle` event (hard 1100ms ceiling)
+  // NOTE: Uses payloadRef (NOT payload in deps) so background refetches NEVER strand the curtain open!
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
     if (lastFitCorridorRef.current === meta.id) return;
+    const isFirstFit = lastFitCorridorRef.current === null;
     lastFitCorridorRef.current = meta.id;
 
     if (orbitRafRef.current !== null) {
       cancelAnimationFrame(orbitRafRef.current);
       orbitRafRef.current = null;
     }
+    if (curtainTimerRef.current !== null) {
+      clearTimeout(curtainTimerRef.current);
+      curtainTimerRef.current = null;
+    }
 
+    const currentPayload = payloadRef.current;
     const bounds =
-      payload && payload.corridorId === meta.id
-        ? getCorridorBounds(payload.points, meta.fallbackBounds)
+      currentPayload && currentPayload.corridorId === meta.id
+        ? getCorridorBounds(currentPayload.points, meta.fallbackBounds)
         : meta.fallbackBounds;
+
+    if (isFirstFit) {
+      map.fitBounds(bounds, {
+        padding: responsivePadding(),
+        pitch: meta.pitch,
+        bearing: meta.bearing,
+        maxZoom: 12.6,
+        duration: 0,
+      });
+      return;
+    }
+
+    setSwitchCurtain({ visible: true, label: `Loading ${meta.routeLabel}…` });
+    let closed = false;
+    const closeCurtain = () => {
+      if (closed) return;
+      closed = true;
+      if (curtainTimerRef.current !== null) {
+        clearTimeout(curtainTimerRef.current);
+        curtainTimerRef.current = null;
+      }
+      setSwitchCurtain((prev) => ({ ...prev, visible: false }));
+    };
+
+    curtainTimerRef.current = setTimeout(closeCurtain, 1050);
+    map.once('idle', closeCurtain);
 
     map.fitBounds(bounds, {
       padding: responsivePadding(),
       pitch: meta.pitch,
       bearing: meta.bearing,
       maxZoom: 12.6,
-      duration: 950,
+      duration: 380,
       essential: true,
     });
-  }, [mapReady, meta, payload]);
+  }, [mapReady, meta]);
 
-  // Dynamic sunrise lighting & alpine slate-blue sky transition
+  // REAL Sun-Driven Dynamic Hillshade Sweep (rAF-throttled for locked 60fps)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    const polar = Math.max(12, Math.min(86, 90 - Math.max(-4, sunNow.altitudeDeg)));
-    const dawnToGold = Math.max(0, Math.min(1, (sunNow.altitudeDeg + 2) / 14));
-    const goldToMorning = Math.max(0, Math.min(1, (sunNow.altitudeDeg - 10) / 18));
+    if (hillshadeRafRef.current !== null) cancelAnimationFrame(hillshadeRafRef.current);
+    hillshadeRafRef.current = requestAnimationFrame(() => {
+      hillshadeRafRef.current = null;
+      const polar = Math.max(12, Math.min(86, 90 - Math.max(-4, sunNow.altitudeDeg)));
+      // Smooth grazing sunrise exaggeration: 0.48 (< 15 deg) -> 0.26 (> 28 deg)
+      const middayT = Math.max(0, Math.min(1, (sunNow.altitudeDeg - 12) / 18));
+      const exag = 0.48 - middayT * 0.22;
 
-    // #7FA6D6 dawn -> #FFD59E golden sunrise -> #FFFFFF bright alpine morning
-    const lightHex =
-      sunNow.altitudeDeg < 10
-        ? mixHex([127, 166, 214], [255, 213, 158], dawnToGold)
-        : mixHex([255, 213, 158], [255, 255, 255], goldToMorning);
-    const intensity = 0.28 + daylightT * 0.42;
+      // Warm dawn gold (2-18 deg) -> crisp alpine white near noon
+      const goldToWhite = Math.max(0, Math.min(1, (sunNow.altitudeDeg - 14) / 16));
+      const hr = Math.round(255 + (235 - 255) * goldToWhite);
+      const hg = Math.round(224 + (244 - 224) * goldToWhite);
+      const hb = Math.round(178 + (255 - 178) * goldToWhite);
+      const ha = (0.28 - goldToWhite * 0.12).toFixed(2);
+      const highlightRgba = `rgba(${hr}, ${hg}, ${hb}, ${ha})`;
 
-    const skyColor = mixHex([19, 34, 56], [37, 65, 102], daylightT);
-    const horizonColor =
-      sunNow.altitudeDeg < 12
-        ? mixHex([40, 62, 96], [116, 102, 112], dawnToGold * 0.7)
-        : mixHex([116, 102, 112], [96, 134, 178], goldToMorning);
+      const lightHex = mixHex([255, 224, 178], [235, 244, 255], goldToWhite);
+      const bgHex = mixHex([9, 13, 20], [16, 24, 38], daylightT);
 
-    try {
-      map.setLight({
-        anchor: 'map',
-        position: [1.35, sunNow.bearingDeg, polar],
-        color: lightHex,
-        intensity,
-      });
-      if (map.getLayer('terrain-hillshade')) {
-        map.setPaintProperty('terrain-hillshade', 'hillshade-illumination-direction', sunNow.bearingDeg);
-        map.setPaintProperty('terrain-hillshade', 'hillshade-exaggeration', 0.24 + daylightT * 0.1);
+      try {
+        map.setLight({
+          anchor: 'map',
+          position: [1.35, sunNow.bearingDeg, polar],
+          color: lightHex,
+          intensity: 0.26 + daylightT * 0.34,
+        });
+        if (map.getLayer('terrain-hillshade')) {
+          map.setPaintProperty('terrain-hillshade', 'hillshade-illumination-anchor', 'map');
+          map.setPaintProperty('terrain-hillshade', 'hillshade-illumination-direction', sunNow.bearingDeg);
+          map.setPaintProperty('terrain-hillshade', 'hillshade-exaggeration', exag);
+          map.setPaintProperty('terrain-hillshade', 'hillshade-highlight-color', highlightRgba);
+          map.setPaintProperty('terrain-hillshade', 'hillshade-shadow-color', 'rgba(8, 16, 32, 0.72)');
+        }
+        if (map.getLayer('background')) {
+          map.setPaintProperty('background', 'background-color', bgHex);
+        }
+        map.setSky({
+          'sky-color': bgHex,
+          'sky-horizon-blend': 0.42,
+          'horizon-color': mixHex([26, 40, 62], [52, 76, 108], daylightT),
+          'horizon-fog-blend': 0.65,
+          'fog-color': bgHex,
+          'fog-ground-blend': 0.22,
+          'atmosphere-blend': 0.48 + daylightT * 0.16,
+        });
+      } catch {
+        // safe no-op
       }
-      if (map.getLayer('background')) {
-        map.setPaintProperty('background', 'background-color', skyColor);
-      }
-      map.setSky({
-        'sky-color': skyColor,
-        'sky-horizon-blend': 0.52,
-        'horizon-color': horizonColor,
-        'horizon-fog-blend': 0.62,
-        'fog-color': skyColor,
-        'fog-ground-blend': 0.25,
-        'atmosphere-blend': 0.52 + daylightT * 0.18,
-      });
-    } catch {
-      // safe no-op
-    }
+    });
   }, [mapReady, sunNow.altitudeDeg, sunNow.bearingDeg, daylightT]);
 
-  // Smooth bend focus when user clicks a bend inside the inspector
+  // Smooth bend focus from Inspector / Hero link
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !flyTarget) return;
@@ -464,12 +550,12 @@ export function MountainMap({
       zoom: 12.6,
       pitch: 48,
       bearing: meta.bearing,
-      duration: 950,
+      duration: 900,
       essential: true,
     });
   }, [mapReady, flyTarget, meta.bearing]);
 
-  // 3 clean camera presets: Valley (fitBounds), Orbit, 2D
+  // 3 camera presets: Valley, Orbit, 2D (2D capped at maxZoom: 11.7!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || cameraPreset.seq === 0) return;
@@ -486,20 +572,20 @@ export function MountainMap({
 
     if (cameraPreset.preset === 'valley') {
       map.fitBounds(bounds, {
-        padding: responsivePadding(),
+        padding: responsivePadding(false),
         pitch: meta.pitch,
         bearing: meta.bearing,
         maxZoom: 12.6,
-        duration: 950,
+        duration: 850,
         essential: true,
       });
     } else if (cameraPreset.preset === '2d') {
       map.fitBounds(bounds, {
-        padding: responsivePadding(),
+        padding: responsivePadding(true),
         pitch: 0,
         bearing: 0,
-        maxZoom: 12.6,
-        duration: 900,
+        maxZoom: 11.7,
+        duration: 700,
         essential: true,
       });
     } else if (cameraPreset.preset === 'orbit') {
@@ -510,7 +596,7 @@ export function MountainMap({
         center: target,
         zoom: 12.2,
         pitch: 50,
-        duration: 850,
+        duration: 800,
         essential: true,
       });
       const startTime = performance.now();
@@ -528,7 +614,7 @@ export function MountainMap({
     }
   }, [mapReady, cameraPreset, meta, payload, bottleneckPoint]);
 
-  // Bottleneck marker + 2-3 verified town pins (NO raw title tooltips!)
+  // Bottleneck marker + verified town pins (including BOTH Tangmarg & Gulmarg!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -543,7 +629,7 @@ export function MountainMap({
     const isWarmDay = payload.weather.frostRisk === 'LOW';
 
     if (bottleneckPoint) {
-      const sunlitNow = isPointSunlitAtMinutes(bottleneckPoint, payload.timeSlots, currentMinutes);
+      const sunlitNow = isPointSunlitAtSlot(bottleneckPoint, slotIndex);
       const stateClass = sunlitNow
         ? ' sunlit'
         : isWarmDay
@@ -554,7 +640,7 @@ export function MountainMap({
 
       const el = document.createElement('button');
       el.type = 'button';
-      el.setAttribute('aria-label', `Inspect last icy bend at kilometer ${bottleneckPoint.km.toFixed(1)}`);
+      el.setAttribute('aria-label', `Inspect last icy bend at ${bottleneckPoint.km.toFixed(1)} kilometers`);
       el.className = `tl-bottleneck${stateClass}`;
       el.innerHTML =
         '<span class="tl-bottleneck-ring"></span><span class="tl-bottleneck-ring delay"></span><span class="tl-bottleneck-core"></span>';
@@ -588,7 +674,7 @@ export function MountainMap({
       const closest = payload.points.reduce((best, p) =>
         Math.abs(p.km - lm.km) < Math.abs(best.km - lm.km) ? p : best,
       );
-      if (bottleneckPoint && Math.abs(closest.km - bottleneckPoint.km) < 1.1) continue;
+      if (bottleneckPoint && Math.abs(closest.km - bottleneckPoint.km) < 1.0) continue;
 
       const pin = document.createElement('div');
       pin.className = 'tl-pin';
@@ -607,7 +693,7 @@ export function MountainMap({
         .addTo(map);
       landmarkMarkersRef.current.push(marker);
     }
-  }, [mapReady, payload, bottleneckPoint, meta, currentMinutes, severeFreeze]);
+  }, [mapReady, payload, bottleneckPoint, meta, slotIndex, severeFreeze]);
 
   // Active selected bend pin
   useEffect(() => {
@@ -625,7 +711,7 @@ export function MountainMap({
       .addTo(map);
   }, [mapReady, selectedPointIndex, payload]);
 
-  // Vivid white/gold beacon vehicle puck for Test Drive
+  // Bold glowing Test Drive beacon puck + attached live KM · Time badge
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -636,34 +722,88 @@ export function MountainMap({
       return;
     }
 
+    const badgeText = `KM ${driveVehicle.km.toFixed(1)} · ${formatMinutes12h(currentMinutes)}`;
     if (!vehicleMarkerRef.current) {
       const el = document.createElement('div');
       el.className = `tl-vehicle${driveIsIcy ? ' icy' : ''}`;
-      el.innerHTML = '<span class="tl-vehicle-glow"></span><span class="tl-vehicle-puck"></span>';
+      el.innerHTML = `<span class="tl-vehicle-badge">${badgeText}</span><span class="tl-vehicle-ring"></span><span class="tl-vehicle-glow"></span><span class="tl-vehicle-puck"></span>`;
       vehicleMarkerRef.current = new maplibregl.Marker({ element: el, anchor: 'center' })
         .setLngLat([driveVehicle.lon, driveVehicle.lat])
         .addTo(map);
     } else {
       vehicleMarkerRef.current.setLngLat([driveVehicle.lon, driveVehicle.lat]);
-      vehicleMarkerRef.current.getElement().className = `tl-vehicle${driveIsIcy ? ' icy' : ''}`;
+      const el = vehicleMarkerRef.current.getElement();
+      el.className = `tl-vehicle${driveIsIcy ? ' icy' : ''}`;
+      const badge = el.querySelector('.tl-vehicle-badge');
+      if (badge) badge.textContent = badgeText;
     }
-  }, [mapReady, driveVehicle, driveIsIcy]);
+  }, [mapReady, driveVehicle, driveIsIcy, currentMinutes]);
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#132238]">
+    <div className="relative h-full w-full overflow-hidden bg-[#090D14]">
       <div
         ref={containerRef}
         className="z-0 h-full w-full"
         aria-label="3D Himalayan mountain road map"
       />
-      {/* Dynamic sunrise atmospheric wash: twilight cool blue melting into golden rim glow */}
+
+      {/* Subtle sunrise atmospheric wash */}
       <div
         aria-hidden
         className="pointer-events-none fixed inset-0 z-10 transition-colors duration-300"
         style={{
-          background: `radial-gradient(ellipse 80% 70% at 88% 72%, rgba(255, 198, 120, ${goldenAlpha.toFixed(3)}) 0%, rgba(255, 198, 120, 0) 65%), linear-gradient(180deg, rgba(14, 30, 64, ${twilightAlpha.toFixed(3)}) 0%, rgba(14, 30, 64, ${(twilightAlpha * 0.45).toFixed(3)}) 100%)`,
+          background: `radial-gradient(ellipse 80% 70% at 88% 72%, rgba(255, 198, 120, ${goldenAlpha.toFixed(3)}) 0%, rgba(255, 198, 120, 0) 65%), linear-gradient(180deg, rgba(9, 13, 20, ${twilightAlpha.toFixed(3)}) 0%, rgba(9, 13, 20, ${(twilightAlpha * 0.4).toFixed(3)}) 100%)`,
         }}
       />
+
+      {/* Clean frosted obsidian corridor-switch curtain (z-20: map only, HUD stays sharp above!) */}
+      <div
+        aria-hidden
+        className={`pointer-events-none fixed inset-0 z-20 flex items-center justify-center bg-[#070B12]/72 backdrop-blur-md transition-opacity duration-300 ${
+          switchCurtain.visible ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        <div className="alpine-pill rounded-full px-4 py-2 text-[13px] font-medium text-slate-100">
+          {switchCurtain.label}
+        </div>
+      </div>
+
+      {/* Sleek custom hover tooltip over highway bends (zero raw HTML title=!) */}
+      {hoverTip && !driveVehicle && (
+        <div
+          className="alpine-glass pointer-events-none fixed z-30 flex flex-col gap-0.5 rounded-xl px-3 py-2 text-[12px] shadow-xl"
+          style={{
+            left: Math.min(
+              typeof window !== 'undefined' ? window.innerWidth - 260 : hoverTip.x + 14,
+              hoverTip.x + 14,
+            ),
+            top: Math.max(16, hoverTip.y - 54),
+          }}
+        >
+          <div className="tabular font-mono font-semibold text-white">
+            KM {hoverTip.point.km.toFixed(1)} · {Math.round(hoverTip.point.elevationM).toLocaleString()} m
+          </div>
+          <div className="flex items-center gap-1.5 text-slate-200">
+            <span
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{
+                backgroundColor: hoverTip.sunlitNow
+                  ? '#FFB020'
+                  : hoverTip.point.freezeRisk
+                    ? '#38D4FF'
+                    : '#94A3B8',
+              }}
+            />
+            <span>
+              {hoverTip.sunlitNow && hoverTip.point.firstSun
+                ? `Direct sunlight since ${formatHhmm12h(hoverTip.point.firstSun)}`
+                : hoverTip.point.firstSun
+                  ? `Blocked by ${(hoverTip.point.maxRidgeDeg ?? 22).toFixed(1)}° ridge until ${formatHhmm12h(hoverTip.point.firstSun)} ± 8m`
+                  : 'Shaded all day by steep ridge'}
+            </span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -6,7 +6,7 @@ import { Check, Copy, MountainSnow, Snowflake, Sun, WifiOff, X } from 'lucide-re
 import type { CorridorMeta } from '@/lib/corridors';
 import type { CorridorPayload, CorridorPoint } from '@/lib/schema';
 import {
-  simulateShadedBendsForDeparture,
+  simulateDepartureEncounter,
   type SpeedOptimizationResult,
 } from '@/lib/solarClient';
 import { formatShortDate } from '@/lib/format';
@@ -41,10 +41,10 @@ export function PhoneCardModal({
   const leaveMin = optimization?.recommendedDepartureMin ?? null;
 
   const earlySim = payload
-    ? simulateShadedBendsForDeparture(payload, 6 * 60 + 40, speedKmh)
+    ? simulateDepartureEncounter(payload, 6 * 60 + 40, speedKmh)
     : null;
   const lateSim = payload
-    ? simulateShadedBendsForDeparture(
+    ? simulateDepartureEncounter(
         payload,
         isFreezeDay && leaveMin !== null ? leaveMin : 10 * 60,
         speedKmh,
@@ -59,9 +59,9 @@ export function PhoneCardModal({
     try {
       await navigator.clipboard.writeText(url.toString());
       setCopied(true);
-      setTimeout(() => setCopied(false), 2200);
+      setTimeout(() => setCopied(false), 3500);
     } catch {
-      // Fallback safely
+      // Safe fallback
     }
   };
 
@@ -87,7 +87,6 @@ export function PhoneCardModal({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-[390px] rounded-[34px] border-[6px] border-slate-800 bg-[#0B121E] p-5 shadow-[0_32px_90px_rgba(0,0,0,0.65)]"
           >
-            {/* Phone top bar */}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-white">
                 <MountainSnow className="h-5 w-5 text-sun" />
@@ -118,7 +117,6 @@ export function PhoneCardModal({
               {formatShortDate(selectedDate)} · {speedKmh} km/h hill speed
             </p>
 
-            {/* Big departure callout */}
             <div className="mt-4 rounded-2xl border border-white/12 bg-white/[0.06] p-4">
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300">
                 {isFreezeDay ? (
@@ -150,15 +148,12 @@ export function PhoneCardModal({
               )}
             </div>
 
-            {/* Before / After summary */}
             {earlySim && lateSim && (
               <div className="mt-3 grid grid-cols-2 gap-2.5">
                 <div className="rounded-xl border border-ice/35 bg-ice/10 p-3">
                   <div className="text-[12px] text-slate-200">Leave 06:40 AM</div>
                   <div className="tabular mt-0.5 font-mono text-[15px] font-semibold text-ice">
-                    {isFreezeDay
-                      ? `${earlySim.icyCount} icy`
-                      : `${earlySim.shadedCount} shaded`}
+                    {isFreezeDay ? `${earlySim.icyCount} icy` : `${earlySim.shadedCount} shaded`}
                   </div>
                 </div>
                 <div className="rounded-xl border border-sun/35 bg-sun/10 p-3">
@@ -167,8 +162,8 @@ export function PhoneCardModal({
                   </div>
                   <div className="tabular mt-0.5 font-mono text-[15px] font-semibold text-sun">
                     {isFreezeDay
-                      ? lateSim.icyCount > 0 && (optimization?.alwaysShadedCount ?? 0) > 0
-                        ? `${lateSim.icyCount} stays shaded`
+                      ? lateSim.clearableIcyCount === 0 && lateSim.permanentShadeIcyCount > 0
+                        ? `${lateSim.permanentShadeIcyCount} stays shaded`
                         : `${lateSim.icyCount} icy`
                       : `${lateSim.shadedCount} shaded`}
                   </div>

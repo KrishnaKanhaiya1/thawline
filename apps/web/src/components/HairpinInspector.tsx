@@ -36,7 +36,7 @@ export function HairpinInspector({
           exit={{ opacity: 0, x: 20 }}
           transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
           aria-label="Selected bend details"
-          className="alpine-glass thin-scroll pointer-events-auto fixed bottom-[238px] right-4 z-30 max-h-[50vh] w-[min(288px,calc(100vw-32px))] overflow-y-auto rounded-2xl p-3 sm:static sm:min-h-0 sm:max-h-none sm:w-full sm:flex-1 sm:p-3"
+          className="alpine-glass thin-scroll pointer-events-auto fixed bottom-[238px] right-4 z-30 max-h-[50vh] w-[min(288px,calc(100vw-32px))] overflow-y-auto rounded-2xl p-3 sm:static sm:min-h-0 sm:max-h-none sm:w-full sm:flex-1 sm:p-2.5"
         >
           <div className="flex items-start justify-between gap-2">
             <div>

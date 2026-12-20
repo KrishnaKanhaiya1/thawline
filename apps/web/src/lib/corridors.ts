@@ -70,7 +70,7 @@ export const CORRIDOR_LIST: CorridorMeta[] = [
     ],
     landmarks: [
       { km: 0, label: 'Tangmarg' },
-      { km: 2.3, label: 'Drung' },
+      { km: 4.43, label: 'Gulmarg' },
     ],
   },
 ];
