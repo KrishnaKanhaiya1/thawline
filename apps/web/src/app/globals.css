@@ -259,25 +259,25 @@ body {
 .intro-draw-arc {
   stroke-dasharray: 120;
   stroke-dashoffset: 120;
-  animation: intro-draw 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0.1s forwards;
+  animation: intro-draw 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0s forwards;
 }
 
 .intro-draw-peak {
   stroke-dasharray: 120;
   stroke-dashoffset: 120;
-  animation: intro-draw 1.05s cubic-bezier(0.22, 1, 0.36, 1) 0.32s forwards;
+  animation: intro-draw 0.72s cubic-bezier(0.22, 1, 0.36, 1) 0.16s forwards;
 }
 
 .intro-draw-peak-2 {
   stroke-dasharray: 120;
   stroke-dashoffset: 120;
-  animation: intro-draw 1.0s cubic-bezier(0.22, 1, 0.36, 1) 0.56s forwards;
+  animation: intro-draw 0.68s cubic-bezier(0.22, 1, 0.36, 1) 0.32s forwards;
 }
 
 .intro-draw-base {
   stroke-dasharray: 120;
   stroke-dashoffset: 120;
-  animation: intro-draw 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.72s forwards;
+  animation: intro-draw 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.44s forwards;
 }
 
 /* Vivid white/gold beacon vehicle puck for Test Drive */

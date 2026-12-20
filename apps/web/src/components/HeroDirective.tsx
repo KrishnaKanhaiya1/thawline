@@ -264,7 +264,7 @@ export function HeroDirective({
           <p className="text-[13.5px] leading-snug text-slate-200">
             {isFreezeDay && leave12 && bottleneckPoint ? (
               <>
-                Reach last icy bend (
+                Last icy bend (
                 <button
                   type="button"
                   onClick={onInspectBottleneck}
@@ -272,11 +272,15 @@ export function HeroDirective({
                 >
                   KM {bottleneckPoint.km.toFixed(1)}
                 </button>
-                ) at{' '}
+                ) clears{' '}
                 <span className="tabular font-mono text-[13px] font-medium text-white">
-                  {arrivalAtBottleneck} ± 8 min
-                </span>
-                , after direct sun clears it at{' '}
+                  {clears12} ± 8 min
+                </span>{' '}
+                — you arrive at{' '}
+                <span className="tabular font-mono text-[13px] font-medium text-white">
+                  {arrivalAtBottleneck}
+                </span>{' '}
+                at{' '}
                 <span className="tabular font-mono text-[13px] font-medium text-white">
                   {speedKmh} km/h
                 </span>

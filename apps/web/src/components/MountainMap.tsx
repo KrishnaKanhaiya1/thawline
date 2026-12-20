@@ -49,7 +49,7 @@ function responsivePadding(is2d = false) {
     return { top: 240, right: 36, bottom: 168, left: 36 };
   }
   if (is2d) {
-    return { top: 88, right: 320, bottom: 162, left: 390 };
+    return { top: 125, right: 330, bottom: 175, left: 390 };
   }
   return { top: 96, right: 320, bottom: 162, left: 380 };
 }
@@ -584,7 +584,7 @@ export function MountainMap({
         padding: responsivePadding(true),
         pitch: 0,
         bearing: 0,
-        maxZoom: 11.7,
+        maxZoom: 11.1,
         duration: 700,
         essential: true,
       });
@@ -654,9 +654,10 @@ export function MountainMap({
       const clearText = bottleneckPoint.firstSun
         ? `clears ${formatHhmm12h(bottleneckPoint.firstSun)}`
         : 'shaded all day';
+      const pinPrefix = isWarmDay ? 'Last shaded bend' : 'Last bend';
       labelEl.innerHTML = `
         <div class="tl-pin-label bottleneck${stateClass}">
-          Last bend · <span class="tl-pin-num">${bottleneckPoint.km.toFixed(1)} km</span> · ${clearText}
+          ${pinPrefix} · <span class="tl-pin-num">${bottleneckPoint.km.toFixed(1)} km</span> · ${clearText}
         </div>
         <div class="tl-pin-stem bottleneck${stateClass}"></div>
       `;

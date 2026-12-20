@@ -121,6 +121,9 @@ export function ThawLineApp() {
     }
   }, []);
 
+  const handleIntroDone = useCallback(() => setShowIntro(false), []);
+
+  // Only reset speed to corridor default when user switches to a different date? No, keep exact date!
   const loadCorridor = useCallback(
     async (id: CorridorId, dateIso: string) => {
       stopLoops();
@@ -198,7 +201,18 @@ export function ThawLineApp() {
     if (idx !== null && idx !== undefined) {
       return payload.points.find((p) => p.index === idx) ?? null;
     }
-    return payload.points[payload.points.length - 1] ?? null;
+    // Fallback: latest-clearing shaded bend (never the final polyline index!)
+    let latest: CorridorPoint | null = null;
+    let latestMin = -1;
+    for (const p of payload.points) {
+      if (!p.firstSun) continue;
+      const m = parseTimeToMinutes(p.firstSun);
+      if (m > latestMin) {
+        latestMin = m;
+        latest = p;
+      }
+    }
+    return latest ?? payload.points[0] ?? null;
   }, [payload, optimization]);
 
   const selectedPoint: CorridorPoint | null = useMemo(() => {
@@ -540,11 +554,10 @@ export function ThawLineApp() {
                     <span className="inline-flex items-center gap-2 font-medium text-amber-100">
                       <CheckCircle2 className="h-4 w-4 shrink-0 text-sun" />
                       <span>
-                        Cleared sunlit bends · Canyon bend{' '}
-                        <span className="tabular font-mono font-semibold text-white">
-                          KM {drive.intercept.km.toFixed(1)}
-                        </span>{' '}
-                        stays shaded all day
+                        All clearable bends sunlit ·{' '}
+                        {(optimization?.alwaysShadedCount ?? 1) === 1
+                          ? '1 canyon bend stays shaded all day'
+                          : `${optimization?.alwaysShadedCount ?? 1} canyon bends stay shaded all day`}
                       </span>
                     </span>
                     <button
@@ -585,7 +598,15 @@ export function ThawLineApp() {
                 <>
                   <span className="inline-flex items-center gap-2 font-medium text-amber-100">
                     <CheckCircle2 className="h-4 w-4 text-sun" />
-                    <span>0 icy bends hit · Sunlit passage confirmed</span>
+                    <span>
+                      {(optimization?.alwaysShadedCount ?? 0) > 0
+                        ? `All clearable bends sunlit · ${
+                            optimization?.alwaysShadedCount === 1
+                              ? '1 canyon bend stays shaded all day'
+                              : `${optimization?.alwaysShadedCount} canyon bends stay shaded all day`
+                          }`
+                        : '0 icy bends hit · Sunlit passage confirmed'}
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -660,13 +681,13 @@ export function ThawLineApp() {
         speedKmh={speedKmh}
       />
 
-      {/* Flagship 6.8s Cinematic Alpine Boot Intro Overlay (preloads live map underneath!) */}
+      {/* Flagship single-run monotonic Alpine Boot Intro Overlay */}
       {showIntro && (
         <AlpineIntroOverlay
           key={introKey}
           dataReady={Boolean(payload || error)}
           mapReady={mapReady}
-          onDone={() => setShowIntro(false)}
+          onDone={handleIntroDone}
         />
       )}
     </main>

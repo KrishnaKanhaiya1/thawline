@@ -272,23 +272,29 @@ export function RidgeShadowCard({
             </div>
           </div>
 
-          {/* Plain-English verdict */}
+          {/* Plain-English verdict (neutral loading state while fetching ridge profile) */}
           <div
             className={`mt-2 flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium ${
-              !isSunAboveHorizon
-                ? 'border-white/15 bg-white/[0.06] text-slate-200'
-                : isDirectSun
-                  ? 'border-sun/45 bg-sun/15 text-amber-100'
-                  : 'border-ice/45 bg-ice/15 text-[#E0F7FF]'
+              horizonLoading || !horizon
+                ? 'border-white/15 bg-white/[0.06] text-slate-300'
+                : !isSunAboveHorizon
+                  ? 'border-white/15 bg-white/[0.06] text-slate-200'
+                  : isDirectSun
+                    ? 'border-sun/45 bg-sun/15 text-amber-100'
+                    : 'border-ice/45 bg-ice/15 text-[#E0F7FF]'
             }`}
           >
-            {isDirectSun && <Sun className="h-3.5 w-3.5 text-sun" />}
+            {!(horizonLoading || !horizon) && isDirectSun && (
+              <Sun className="h-3.5 w-3.5 text-sun" />
+            )}
             <span>
-              {!isSunAboveHorizon
-                ? 'Before sunrise'
-                : isDirectSun
-                  ? 'Direct sun on road'
-                  : `Blocked by ${compass} ridge`}
+              {horizonLoading || !horizon
+                ? 'Loading ridge profile…'
+                : !isSunAboveHorizon
+                  ? 'Before sunrise'
+                  : isDirectSun
+                    ? 'Direct sun on road'
+                    : `Blocked by ${compass} ridge`}
             </span>
           </div>
 

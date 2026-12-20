@@ -171,6 +171,7 @@ export function computeDepartureForSpeed(
   let maxDepartureMin: number | null = null;
   let controllingPointIndex: number | null = null;
   let lastBendClearsMin: number | null = null;
+  let latestClearingIndex: number | null = null;
   let alwaysShadedCount = 0;
 
   for (const pt of payload.points) {
@@ -181,6 +182,7 @@ export function computeDepartureForSpeed(
     const firstSunMin = parseTimeToMinutes(pt.firstSun);
     if (lastBendClearsMin === null || firstSunMin > lastBendClearsMin) {
       lastBendClearsMin = firstSunMin;
+      latestClearingIndex = pt.index;
     }
     if (!pt.freezeRisk) continue;
 
@@ -192,8 +194,22 @@ export function computeDepartureForSpeed(
     }
   }
 
-  if (controllingPointIndex === null && payload.recommendation.controllingPointIndex !== null) {
-    controllingPointIndex = payload.recommendation.controllingPointIndex;
+  // Guard loop: guarantee departing at recommendedDepartureMin leaves 0 clearable icy hits
+  // across ALL 3 corridors and ALL 4 speeds (handles float/rounding edge cases strictly).
+  if (maxDepartureMin !== null) {
+    while (
+      maxDepartureMin < 12 * 60 &&
+      simulateDepartureEncounter(payload, maxDepartureMin, safeSpeed).clearableIcyCount > 0
+    ) {
+      maxDepartureMin += 1;
+    }
+  }
+
+  // On warm non-freeze days (no controllingPointIndex), pick the latest-clearing shaded bend
+  // instead of falling back to the final polyline endpoint!
+  if (controllingPointIndex === null) {
+    controllingPointIndex =
+      payload.recommendation.controllingPointIndex ?? latestClearingIndex;
   }
 
   return {
