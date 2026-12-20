@@ -2,7 +2,7 @@ version = 0.1
 
 [default.deploy.parameters]
 stack_name = "thawline-prod"
-region = "ap-south-1"
+region = "us-east-1"
 resolve_s3 = true
 capabilities = "CAPABILITY_IAM"
 parameter_overrides = "FrontendOrigin=\"*\""
