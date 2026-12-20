@@ -1,14 +1,21 @@
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { fetchCorridorDemGrid, computeHorizonsParallel } from '../core/index.js';
-import { CORRIDORS, densifyWaypoints, type StoredHorizonFile } from '../shared/corridors.js';
+import { fetchCorridorDemGrid, computeHorizonsParallel, TILE_SIZE } from '../core/index.js';
+import {
+  CORRIDORS,
+  isValidCorridorId,
+  densifyWaypoints,
+  type StoredHorizonFile,
+} from '../shared/corridors.js';
 
 const s3 = new S3Client({});
 const BUCKET = process.env.ARTIFACTS_BUCKET!;
 
 export const handler = async (corridorId: string) => {
-  const cfg = CORRIDORS[corridorId];
-  if (!cfg) throw new Error(`Unknown corridorId: ${corridorId}`);
-
+  const startedAt = Date.now();
+  if (!isValidCorridorId(corridorId)) {
+    throw new Error(`Unknown corridorId: ${corridorId}`);
+  }
+  const cfg = CORRIDORS[corridorId]!;
   const points = densifyWaypoints(cfg.waypoints, 12);
 
   // Pull Terrarium tiles directly from us-east-1 S3 (data locality = $0 transfer)
@@ -16,6 +23,7 @@ export const handler = async (corridorId: string) => {
     baseUrl: 'https://elevation-tiles-prod.s3.us-east-1.amazonaws.com/terrarium',
     concurrency: 8,
   });
+  const tileCount = (grid.widthPx / TILE_SIZE) * (grid.heightPx / TILE_SIZE);
 
   // workerCount: 1 keeps ray-marching single-threaded and esbuild-safe
   const horizons = await computeHorizonsParallel(grid, points, { workerCount: 1 });
@@ -35,14 +43,36 @@ export const handler = async (corridorId: string) => {
   };
 
   const key = `horizons/${corridorId}.json`;
+  const body = JSON.stringify(file);
   await s3.send(
     new PutObjectCommand({
       Bucket: BUCKET,
       Key: key,
-      Body: JSON.stringify(file),
+      Body: body,
       ContentType: 'application/json',
     }),
   );
 
-  return { corridorId, pointCount: horizons.length, s3Key: key, status: 'SUCCEEDED' };
+  const durationMs = Date.now() - startedAt;
+  console.log(
+    JSON.stringify({
+      level: 'INFO',
+      service: 'horizon-builder',
+      corridorId,
+      tileCount,
+      pointCount: horizons.length,
+      bytes: Buffer.byteLength(body),
+      durationMs,
+      s3Key: key,
+    }),
+  );
+
+  return {
+    corridorId,
+    tileCount,
+    pointCount: horizons.length,
+    durationMs,
+    s3Key: key,
+    status: 'SUCCEEDED',
+  };
 };

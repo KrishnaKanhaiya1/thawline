@@ -3,7 +3,9 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "vitest run",
+    "build": "tsc --noEmit",
+    "verify:live": "tsx scripts/verify-live.ts"
   },
   "keywords": [],
   "author": "",
@@ -21,6 +23,8 @@
     "@types/pngjs": "^6.0.5",
     "@types/suncalc": "^1.9.2",
     "esbuild": "^0.28.2",
-    "typescript": "^7.1.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

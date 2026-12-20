@@ -1,0 +1,377 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-obsidian: #05070b;
+  --ink-bone: #eef2f6;
+  --ink-muted: #8a96a3;
+  --freeze-core: #ee5b2c;
+  --freeze-glow: #c52c20;
+  --shaded-core: #f8a94f;
+  --sunlit-core: #22e58b;
+  --ice-accent: #38e8ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-obsidian);
+  color: var(--ink-bone);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "ss01" 1;
+}
+
+/* Refractive obsidian instrument glass — hairline specular rim, zero chunky borders */
+.glass-obsidian {
+  background: rgba(7, 10, 15, 0.72);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 20px 56px rgba(0, 0, 0, 0.56);
+}
+
+.glass-pill {
+  background: rgba(7, 11, 18, 0.72);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* Subtle edge vignettes so frameless typography stays razor legible over snow & rock */
+.vignette-top-left {
+  background: radial-gradient(
+    ellipse 66% 62% at 11% 14%,
+    rgba(5, 8, 13, 0.86) 0%,
+    rgba(5, 8, 13, 0.48) 54%,
+    rgba(5, 8, 13, 0) 100%
+  );
+}
+
+.vignette-bottom {
+  background: linear-gradient(
+    to top,
+    rgba(5, 8, 13, 0.90) 0%,
+    rgba(5, 8, 13, 0.40) 50%,
+    rgba(5, 8, 13, 0) 100%
+  );
+}
+
+/* Keep ALL HTML MapLibre markers strictly below HUD scrims & panels */
+.maplibregl-marker {
+  z-index: 10 !important;
+}
+
+/* Bottleneck crimson radar beacon */
+@keyframes radar-pulse {
+  0% {
+    transform: translate(-50%, -50%) scale(0.45);
+    opacity: 0.92;
+  }
+  70% {
+    transform: translate(-50%, -50%) scale(2.8);
+    opacity: 0.18;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(3.4);
+    opacity: 0;
+  }
+}
+
+.thawline-beacon {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.thawline-beacon-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 1.5px solid #ee5b2c;
+  box-shadow: 0 0 12px rgba(197, 44, 32, 0.72);
+  animation: radar-pulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.thawline-beacon-ring.delay {
+  animation-delay: 1.15s;
+}
+
+.thawline-beacon-core {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+  background: #ff6c3f;
+  border: 2px solid #05070b;
+  box-shadow: 0 0 14px rgba(238, 91, 44, 0.95);
+}
+
+.thawline-beacon.clear .thawline-beacon-ring {
+  border-color: #22e58b;
+  box-shadow: 0 0 12px rgba(34, 229, 139, 0.55);
+}
+
+.thawline-beacon.clear .thawline-beacon-core {
+  background: #22e58b;
+  box-shadow: 0 0 12px rgba(34, 229, 139, 0.85);
+}
+
+/* Selected active pin */
+.thawline-selected-pin {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+}
+
+.thawline-selected-pin::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  border: 1.5px solid rgba(56, 232, 255, 0.85);
+  box-shadow: 0 0 14px rgba(56, 232, 255, 0.65);
+  animation: radar-pulse 2.0s ease-out infinite;
+}
+
+.thawline-selected-pin::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+  background: #38e8ff;
+  border: 2px solid #05070b;
+  box-shadow: 0 0 12px #38e8ff;
+}
+
+/* 3D floating elevation callout with hairline vertical stem */
+.thawline-callout {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+/* Hide secondary landmark & wide bottleneck callout text on small phones to prevent clipping */
+.thawline-callout.landmark {
+  display: none;
+}
+
+@media (min-width: 640px) {
+  .thawline-callout.landmark {
+    display: flex;
+  }
+}
+
+.thawline-callout.bottleneck-callout {
+  display: none;
+}
+
+@media (min-width: 640px) {
+  .thawline-callout.bottleneck-callout {
+    display: flex;
+  }
+}
+
+.thawline-callout-label {
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: rgba(5, 7, 11, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-family: var(--font-jetbrains-mono), monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
+  color: #eef2f6;
+  white-space: nowrap;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+
+.thawline-callout-label.bottleneck {
+  border-color: rgba(238, 91, 44, 0.55);
+  color: #ffd7c9;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.thawline-callout-label.bottleneck.clear {
+  border-color: rgba(34, 229, 139, 0.5);
+  color: #c7f9e2;
+}
+
+.thawline-callout-stem {
+  width: 1px;
+  height: 22px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.08));
+}
+
+.thawline-callout-stem.bottleneck {
+  height: 30px;
+  background: linear-gradient(to bottom, rgba(238, 91, 44, 0.9), rgba(238, 91, 44, 0.1));
+}
+
+.thawline-callout-stem.bottleneck.clear {
+  background: linear-gradient(to bottom, rgba(34, 229, 139, 0.85), rgba(34, 229, 139, 0.1));
+}
+
+/* Illuminated Drive Simulator Vehicle marker */
+.thawline-vehicle {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  pointer-events: none;
+}
+
+.thawline-vehicle-glow {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(56, 232, 255, 0.55) 0%, rgba(56, 232, 255, 0) 70%);
+}
+
+.thawline-vehicle.intercept .thawline-vehicle-glow {
+  background: radial-gradient(circle, rgba(238, 91, 44, 0.78) 0%, rgba(197, 44, 32, 0) 72%);
+}
+
+.thawline-vehicle-arrow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+  background: #38e8ff;
+  border: 2px solid #05070b;
+  box-shadow: 0 0 18px rgba(56, 232, 255, 0.95);
+}
+
+.thawline-vehicle.intercept .thawline-vehicle-arrow {
+  background: #ff6c3f;
+  box-shadow: 0 0 22px rgba(238, 91, 44, 1);
+}
+
+/* Transparent-track hairline timeline slider */
+.timeline-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+
+.timeline-range:focus {
+  outline: none;
+}
+
+.timeline-range::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+.timeline-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 2px;
+  height: 52px;
+  background: #38e8ff;
+  border-radius: 2px;
+  box-shadow: 0 0 12px rgba(56, 232, 255, 0.95), 0 0 3px #ffffff;
+  cursor: ew-resize;
+}
+
+.timeline-range::-moz-range-track {
+  height: 100%;
+  background: transparent;
+}
+
+.timeline-range::-moz-range-thumb {
+  width: 2px;
+  height: 52px;
+  border: none;
+  background: #38e8ff;
+  border-radius: 2px;
+  box-shadow: 0 0 12px rgba(56, 232, 255, 0.95), 0 0 3px #ffffff;
+  cursor: ew-resize;
+}
+
+/* Subtle MapLibre control overrides */
+.maplibregl-ctrl-attrib {
+  background: rgba(5, 7, 11, 0.5) !important;
+  color: rgba(138, 150, 163, 0.72) !important;
+  font-size: 9px !important;
+  backdrop-filter: blur(6px);
+  border-radius: 6px 0 0 0 !important;
+}
+
+.maplibregl-ctrl-attrib a {
+  color: rgba(200, 212, 224, 0.75) !important;
+}
+
+.maplibregl-ctrl-bottom-right {
+  bottom: 4px !important;
+  right: 6px !important;
+}
+
+/* Custom thin scrollbar for drawers */
+.thin-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+/* Crisp keyboard focus ring only (no sticky outline on mouse click) */
+button:focus {
+  outline: none;
+}
+
+button:focus-visible {
+  outline: 1.5px solid rgba(56, 232, 255, 0.7);
+  outline-offset: 2px;
+}
+
+/* Native date input dark scheme */
+input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: invert(0.8);
+  cursor: pointer;
+}

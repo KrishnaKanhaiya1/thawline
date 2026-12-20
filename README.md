@@ -1,177 +1,136 @@
-# Ask the Dev
-- https://share.gemini.google/SUxh48MBbjlI
+# ThawLine — Himalayan Solar-Shadow & Safe-Departure Engine
 
-# ThawLine — AWS Serverless Infrastructure (`infra/`)
+> **At 06:40 AM on a Himalayan pass, weather apps say "Sunny."**
+> Steep valley walls keep key hairpins in deep ridge shadow for 2–4 hours after astronomical sunrise — locking overnight frost and meltwater across asphalt long after the peaks glow gold.
 
-**ThawLine** is a 3D Himalayan Winter Road Safety & Safe-Departure Engine. Mountain ridges keep key Himalayan roads and hairpin bends in shadow for hours after sunrise, leaving overnight frost and black ice frozen even when weather apps report sunny skies.
-
-This repository contains the **AWS SAM (`infra/`)** serverless backend that ingests real 3D elevation data (AWS Open Data Terrarium), computes terrain horizon profiles in parallel, bakes daily `<50 KB` sun-shadow safety files at 4:00 AM IST, and serves on-demand custom-date queries with sub-150ms caching.
+**ThawLine** is a deterministic, zero-ML topographic solar-shadow engine and 3D terrain explorer built for **WeMakeDevs x AWS Builder Center — Winter Hacks**. It ingests **AWS Open Data Terrarium DEM tiles** inside `us-east-1`, precomputes 72-bearing horizon profiles via **AWS Step Functions**, bakes compact daily safety JSONs at **04:00 AM IST**, and serves them globally from **Amazon CloudFront** — letting drivers see *exact* sunlit clearing windows and simulate departures bend-by-bend before turning the key.
 
 ---
 
-## Corridors Covered
-* `manali-atal-tunnel` — Manali to Atal Tunnel (South Portal)
-* `kufri-narkanda` — Kufri to Narkanda (NH-5)
-* `tangmarg-gulmarg` — Tangmarg to Gulmarg
+## Live Production AWS Endpoints
+
+| Path | Endpoint | Backing Service | Typical Response |
+| --- | --- | --- | --- |
+| **Today's Pre-Baked (IST)** | `https://d2e5tt0othotyn.cloudfront.net/public/{corridorId}/{YYYY-MM-DD}.json` | CloudFront OAC → Private S3 | `64–95 ms` warm edge hit (`BLR50-P1`), `8–13 KB` |
+| **Custom Date On-Demand** | `https://phf9hhe20c.execute-api.us-east-1.amazonaws.com/prod/corridor/{corridorId}?date={YYYY-MM-DD}` | HTTP API Gateway → Lambda → DynamoDB cache-aside | `HIT`/`MISS` with 24h TTL |
+
+### Corridors Covered
+- `manali-atal-tunnel` — Manali → Atal Tunnel (South Portal), NH-3 (`1,894–3,069 m`)
+- `kufri-narkanda` — Kufri → Narkanda, NH-5 (`2,200–2,708 m`)
+- `tangmarg-gulmarg` — Tangmarg → Gulmarg (`2,150–2,650 m`)
 
 ---
 
-## Architecture Overview
+## Architecture — `us-east-1` Data Locality
 
-```text
-[AWS Open Data: s3://elevation-tiles-prod]
-                    │
-                    ▼
-[AWS Step Functions (Inline Map — 3 Corridors in Parallel)]
-                    │
-                    ▼
-        [HorizonBuilderLambda (1024 MB, arm64)]
-                    │  writes static /horizons/{id}.json
-                    ▼
-       [Amazon S3 (Private Bucket + OAC)] ◄────────────────────────┐
-          │                         │                              │
-          │ reads horizons          │ serves /public/{id}/{date}   │
-          ▼                         ▼                              │
-[EventBridge Scheduler]      [Amazon CloudFront CDN]               │
-  (04:00 AM IST Daily)       (x-cache: Hit from cloudfront)        │
-          │                                                        │
-          ▼                                                        │
-  [DailyBakeLambda] ──► Open-Meteo API ──► writes /public/*.json ──┘
-          │
-          └──► writes cache (48h TTL) ──► [Amazon DynamoDB (ThawLineCache)]
-                                                        ▲
-                                                        │ cache-aside (HIT/MISS)
-[Frontend App] ──► [API Gateway (HTTP API)] ──► [DateQueryLambda]
+```mermaid
+flowchart LR
+    OD["AWS Open Data S3\nelevation-tiles-prod"] --> SFN["Step Functions\nInline Map (3x parallel)"]
+    SFN --> HB["HorizonBuilderLambda\n1024 MB arm64"]
+    HB -->|"/horizons/{id}.json"| S3["Private S3 Bucket\nOAC + AES256"]
+    EB["EventBridge Scheduler\n04:00 AM IST (22:30 UTC)"] --> DB["DailyBakeLambda\n512 MB arm64"]
+    S3 --> DB
+    OM["Open-Meteo Hourly\nTemp / Dew / Precip"] --> DB
+    DB -->|"/public/{id}/{date}.json"| S3
+    DB -->|"48h TTL"| DDB["DynamoDB\nThawLineCache"]
+    S3 --> CF["CloudFront CDN\nhttp2and3 + OAC"]
+    CF --> WEB["apps/web\nNext.js + MapLibre 3D"]
+    WEB --> APIGW["API Gateway\nHTTP API (prod)"]
+    APIGW --> DQ["DateQueryLambda\nValidation + Cache-Aside"]
+    DQ <--> DDB
+    S3 --> DQ
+    OM --> DQ
 ```
 
-### AWS Services Used
-1. **Amazon S3 (`thawline-artifacts-<account-id>`):** 100% private bucket storing static mountain horizon profiles (`/horizons/{corridorId}.json`) and daily pre-baked `<50 KB` safety files (`/public/{corridorId}/{date}.json`).
-2. **AWS Step Functions (`BuildCorridorsStateMachine`) + `HorizonBuilderLambda`:** Inline Map state that processes all 3 Himalayan corridors in parallel, pulling Terrarium DEM tiles and running `@thawline/core` ray-marching (`1024 MB` RAM, `60s` timeout, `arm64`).
-3. **Amazon EventBridge Scheduler + `DailyBakeLambda`:** Scheduled daily at **04:00 AM IST** (`cron(30 22 * * ? *)` UTC) to combine static horizons with live Open-Meteo overnight weather, bake `/public/` JSONs, and warm DynamoDB.
-4. **API Gateway (HTTP API) + `DateQueryLambda` + DynamoDB (`ThawLineCache`):** Handles custom date queries (`GET /corridor/{id}?date=YYYY-MM-DD`) using a DynamoDB cache-aside pattern with automatic TTL expiration.
-5. **Amazon CloudFront (with OAC):** Edge-caches `/public/*` JSONs with `Cache-Control: public, max-age=3600, s-maxage=86400` for fast loads on patchy mountain 3G.
+### Why This Design Scales for $0
+- **Data Locality in `us-east-1`:** `HorizonBuilderLambda` pulls Terrarium PNG tiles directly from `elevation-tiles-prod` in the same region ($0 cross-region transfer).
+- **Precomputed Static Horizons:** Terrain doesn't move — the heavy 72-bearing × 150-step bilinear ray-march runs once per corridor, not per user request.
+- **Least-Privilege IAM:** Every Lambda uses prefix-scoped S3 statements (`/horizons/*` vs `/public/*`) and exact DynamoDB actions (`GetItem`/`PutItem` — no `Scan`, `DeleteItem`, or wildcard `*`).
+- **Observable Edge Telemetry:** Custom CloudFront `ResponseHeadersPolicy` and API Gateway `ExposeHeaders` expose `x-cache`, `x-amz-cf-pop`, `x-amz-cf-id`, `x-thawline-cache`, `x-thawline-source`, and `x-thawline-compute-ms` (redeploy `infra/` to activate on the live distribution).
 
 ---
 
-## API & Data Contract
+## Deterministic Solar & Ray-Marching Math (`infra/src/core/`)
 
-### Endpoints (GET — No Auth Required)
-* **Today's Pre-Baked Data (CloudFront CDN):**
-  ```text
-  GET https://<CLOUDFRONT_DOMAIN>/public/{corridorId}/{YYYY-MM-DD}.json
-  ```
-* **Custom Date Query (API Gateway + DynamoDB Cache):**
-  ```text
-  GET https://<API_GATEWAY_URL>/prod/corridor/{corridorId}?date={YYYY-MM-DD}
-  ```
-
-### Response JSON Schema
-Both endpoints return the exact same compact `<50 KB` JSON format:
-
-```json
-{
-  "corridorId": "manali-atal-tunnel",
-  "name": "Manali – Atal Tunnel (South Portal)",
-  "date": "2026-12-21",
-  "generatedAt": "2026-12-19T18:14:22.734Z",
-  "weather": {
-    "overnightMinTempC": -2.4,
-    "precipMm": 0.4,
-    "frostRisk": "HIGH"
-  },
-  "recommendation": {
-    "leaveAt": "09:40",
-    "speedKmh": 35,
-    "controllingPointIndex": 48
-  },
-  "timeSlots": ["06:00", "06:10", "06:20", "...", "16:30"],
-  "points": [
-    {
-      "index": 0,
-      "lat": 32.2432,
-      "lon": 77.1887,
-      "km": 0,
-      "elevationM": 1894,
-      "firstSun": "07:30",
-      "lastSun": "16:30",
-      "freezeRisk": true,
-      "sunlitMask": "0000000001111111111111111111111111111111111111111111111111111111"
-    }
-  ]
-}
-```
-
-### Frontend Time-Slider Color Logic
-Each character in `sunlitMask` (`"0"` = shaded, `"1"` = sunlit) aligns 1-to-1 with `timeSlots`. For slider index `i`:
-* `point.sunlitMask[i] === "1"` → **Sunlit (Green)**
-* `point.sunlitMask[i] === "0"` and `point.freezeRisk === true` → **Freeze-Risk (Red)**
-* `point.sunlitMask[i] === "0"` and `point.freezeRisk === false` → **Shaded (Blue/Gray)**
+1. **Terrarium Elevation Decode:** `pngjs` 4-byte RGBA stride `(y * 256 + x) * 4`, decoded as `elevation_m = R * 256 + G + B / 256 - 32768`.
+2. **Web Mercator Cosine Ground Scale (`z=12`):**
+   $$\text{mpp}(\phi, z) = \frac{156543.03392 \cdot \cos(\phi)}{2^z}$$
+   At Manali ($32.3^\circ\text{N}$), this yields **~32.3 m/px** (correcting the 18% error of ignoring latitude cosine).
+3. **Bilinear Tile-Seam Interpolation:** Elevation samples sit at pixel centers `(i + 0.5)`, interpolated smoothly across stitched tile boundaries with zero nearest-neighbor staircase artifacts.
+4. **72-Bearing Horizon Ray-March:** For every $5^\circ$ compass bearing $\theta$, marches $150 \times 32\text{ m}$ ($\approx 4.8\text{ km}$) using Web Mercator southward $y$-sign `dx = +sin(θ)`, `dy = -cos(θ)`, recording $\max_s \operatorname{atan2}(h_s - h_0, d_s)$.
+5. **Solar Bearing Alignment:** Converts `suncalc` South-based clockwise azimuth (rad) to true-North compass bearing: `(((azRad * 180 / Math.PI) + 180) % 360 + 360) % 360`.
+6. **Direct-Sun & Safe-Departure Rule:**
+   - Point is sunlit when $\alpha_{\text{sun}} > 0^\circ$ and $\alpha_{\text{sun}} > H_{\text{ridge}}(\theta_{\text{sun}})$.
+   - Overnight freeze rule triggers `HIGH` when overnight (20:00–07:00 IST) min temp $\le 1.0^\circ\text{C}$, or $\le 2.5^\circ\text{C}$ with precipitation $> 0.2\text{ mm}$.
+   - For speed $v$ (km/h) and bend distance $d_i$ (km) clearing at $t_{\text{sun},i}$, safe departure is $\max_i \operatorname{round}(t_{\text{sun},i} - 60 \cdot d_i / v)$.
+   - Permanent ravine shade (`firstSun === null`) on a freezing day explicitly remains `freezeRisk: true`.
 
 ---
 
-## Project Structure
+## Verification — 7 Deterministic Vitest Proofs
 
-```text
-infra/
-├── template.yaml                  # Complete AWS SAM stack
-├── samconfig.toml                 # Deployment parameters
-├── package.json                   # AWS SDK v3, pngjs, suncalc, esbuild
-├── tsconfig.json
-└── src/
-    ├── core/                      # @thawline/core math & DEM engine
-    ├── shared/corridors.ts        # Corridor waypoints & payload formatter
-    ├── horizon-builder/index.ts   # Step Functions parallel DEM worker
-    ├── daily-bake/index.ts        # 04:00 AM IST EventBridge baker
-    └── date-query/index.ts        # API Gateway + DynamoDB cache-aside handler
-```
+Run the full backend proof suite, TypeScript check, and live AWS E2E probe:
 
----
-
-## Deployment Guide
-
-### Prerequisites
-* Node.js 20+
-* AWS CLI configured (`aws configure`)
-* AWS SAM CLI installed (`sam --version`)
-
-### 1. Install Dependencies & Deploy
 ```bash
 cd infra
 npm install
-export PATH="$PWD/node_modules/.bin:$PATH"
+npm test            # 7 deterministic analytic proofs (Vitest)
+npm run build       # tsc --noEmit (strict ES2022 / NodeNext)
+npm run verify:live # Probes live CloudFront & API Gateway across all 3 corridors
+```
+
+| # | Proof | Assertion |
+| --- | --- | --- |
+| 1 | 100 m Vertical Wall (Due East) | At $10^\circ$ sun, shadow ends at ~567.1 m ($\pm 1.1$ pixel) |
+| 2 | Flat-Plane Zero-Horizon Sanity | Zero DEM returns `0°` across all 72 bearings |
+| 3 | `suncalc` Winter Solstice Bearing | Manali Dec 21 08:30 IST in `122°–138°` (SE), solar noon `~180°` (S) + calendar date validation |
+| 4 | Web Mercator Cosine Scale | `z=12` at $32.3^\circ\text{N}$ is `~32.3 m/px` (not `38.2 m/px` equator value) |
+| 5 | Bilinear Tile-Seam Continuity | Monotonic continuous ramp across `x=255 -> 256` tile boundary |
+| 6 | Safe-Departure Optimizer | Frozen bend optimization, permanent-shade `freezeRisk: true` safety, warm-day clear |
+| 7 | Bounded `mapWithConcurrency` | Order preservation, strict in-flight concurrency cap, rejection propagation |
+
+---
+
+## Frontend 3D GIS Explorer (`apps/web/`)
+
+Built with **Next.js (App Router, static export ready) + TypeScript + Tailwind CSS + MapLibre GL v5 + Zod + Framer Motion + Lucide**.
+
+- **Cinematic 3D Valley Lighting:** Esri World Imagery draped over live AWS Open Data Terrarium 3D DEM (`exaggeration: 1.4`), desaturated obsidian grading, atmospheric horizon haze, and real-time sun-synced `map.setLight`.
+- **4-Layer Volumetric Corridor:** Coalesced GeoJSON segments for 60fps scrubbing (obsidian casing → luminous glow → semantic core → animated hazard overlay on `FREEZE_RISK` spans) + pulsing crimson bottleneck beacon.
+- **Kinetic Drive Simulator:** Pick hill speed (`20 / 25 / 35 / 45 km/h`, instant client-side recalc) and drive from KM 0 at any departure time — intercepting shaded freeze zones early or confirming 100% sunlit passage at the recommended window.
+- **Live 360° Horizon Skyline PiP:** Plots the real 72-bearing Himalayan mountain ridge profile (reads pre-baked `horizonProfiles` from Lambda when present, or computes directly from AWS Open Data Terrarium DEM tiles in the browser!) with a live solar trajectory arc.
+- **Click-Any-Hairpin Inspector & AWS Proof Modal:** Full bend telemetry, Open-Meteo rule breakdown, live measured latency/KB/Zod validation, and active `us-east-1` path diagram.
+
+```bash
+cd apps/web
+npm install
+npm run dev     # Works out-of-the-box against live AWS endpoints (no .env required)
+npm run build   # Static export -> apps/web/out/ (Amplify / CloudFront / Vercel ready)
+```
+
+---
+
+## Deploying Backend Updates (`infra/`)
+
+> **Stability note:** All CloudFormation Logical IDs, S3 bucket name (`thawline-artifacts-${AWS::AccountId}`), and DynamoDB table/key schema (`ThawLineCache`, `corridorId` HASH / `date` RANGE) are strictly preserved.
+
+```bash
+cd infra
 sam build && sam deploy
 ```
 
-### 2. Build Static Terrain Horizons (Step Functions)
-Trigger the parallel Inline Map across all 3 corridors (replace `<REGION>` and `<STATE_MACHINE_ARN>` from the deploy outputs):
+To regenerate horizon files and daily pre-baked payloads after deploy:
 ```bash
 aws stepfunctions start-execution \
-  --region <REGION> \
+  --region us-east-1 \
   --state-machine-arn "<STATE_MACHINE_ARN>" \
   --input '["manali-atal-tunnel", "kufri-narkanda", "tangmarg-gulmarg"]'
 ```
 
-### 3. Trigger Initial Daily Bake
-Populate S3 `/public/` and DynamoDB immediately without waiting for 04:00 AM IST:
-```bash
-aws lambda invoke \
-  --region <REGION> \
-  --function-name $(aws cloudformation describe-stack-resources --region <REGION> --stack-name thawline-prod --query "StackResources[?LogicalResourceId=='DailyBakeLambda'].PhysicalResourceId" --output text) \
-  /tmp/bake-out.json && cat /tmp/bake-out.json
-```
-
-### 4. Verify Caching
-```bash
-# CloudFront Edge Cache (run twice -> verify x-cache: Hit from cloudfront)
-curl -I "https://<CLOUDFRONT_DOMAIN>/public/manali-atal-tunnel/<YYYY-MM-DD>.json"
-
-# DynamoDB Cache-Aside (run twice -> verify X-ThawLine-Cache: MISS then HIT)
-curl -i "https://<API_GATEWAY_URL>/prod/corridor/manali-atal-tunnel?date=2026-12-21" | head -n 10
-```
-
 ---
 
-## Security & Cost Design
-* **Least-Privilege IAM:** Every Lambda function uses scoped SAM policy templates (`S3ReadPolicy`, `S3WritePolicy`, `DynamoDBCrudPolicy`)—no wildcard `*` write permissions or hardcoded credentials.
-* **Private S3 + OAC:** All public S3 access is blocked; only CloudFront can read `/public/*` via Origin Access Control (SigV4).
-* **$0 Serverless Footprint:** Uses Node.js 20 on `arm64` (Graviton2), DynamoDB `PAY_PER_REQUEST` with TTL, HTTP API Gateway, and pre-baked static JSONs—operating completely within AWS Free Tier limits.
+## Explicit Engineering & Scientific Scope
+
+- **What ThawLine computes:** Deterministic topographic ridge solar-shadow windows at ~30 m DEM resolution (`z=12` Web Mercator Terrarium) combined with Open-Meteo overnight freeze thresholds (`temp`, `dew_point`, `precipitation`).
+- **What ThawLine does NOT model:** Tree canopies, rock overhangs, retaining walls, wind chill, asphalt thermal inertia, snow-clearing operations, or live wet pavement.
+- **No black-ice guarantees:** ThawLine does **not** use AI/ML to predict black ice or guarantee ice-free roads. Always follow BRO/district advisories and drive for real-world conditions.

@@ -5,7 +5,7 @@ Description: ThawLine - 3D Himalayan Winter Road Sun-Shadow & Safe-Departure Eng
 Parameters:
   FrontendOrigin:
     Type: String
-    Default: "*" # Lock to your CloudFront/Vercel domain before Sunday 1:30 PM audit
+    Default: "*" # Lock to your CloudFront/Vercel domain in production
 
 Globals:
   Function:
@@ -26,6 +26,10 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "thawline-artifacts-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -36,6 +40,9 @@ Resources:
           - AllowedHeaders: ["*"]
             AllowedMethods: [GET, HEAD]
             AllowedOrigins: [!Ref FrontendOrigin]
+            ExposedHeaders:
+              - ETag
+              - Content-Length
             MaxAge: 3600
 
   # 2. DynamoDB Cache Table (On-Demand = $0 Free Tier)
@@ -67,10 +74,14 @@ Resources:
       MemorySize: 1024
       Timeout: 60
       Policies:
-        - S3WritePolicy:
-            BucketName: !Ref ThawLineArtifactsBucket
         - Statement:
-            - Effect: Allow
+            - Sid: WriteCorridorHorizonsOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ThawLineArtifactsBucket.Arn}/horizons/*"
+            - Sid: ReadPublicTerrariumDemTiles
+              Effect: Allow
               Action:
                 - s3:GetObject
               Resource: "arn:aws:s3:::elevation-tiles-prod/*"
@@ -105,10 +116,24 @@ Resources:
                   Type: Task
                   Resource: !GetAtt HorizonBuilderLambda.Arn
                   Retry:
-                    - ErrorEquals: ["Lambda.ServiceException", "Lambda.AWSLambdaException"]
+                    - ErrorEquals:
+                        - Lambda.ServiceException
+                        - Lambda.AWSLambdaException
+                        - Lambda.SdkClientException
+                        - Lambda.TooManyRequestsException
                       IntervalSeconds: 2
-                      MaxAttempts: 2
+                      MaxAttempts: 3
                       BackoffRate: 2
+                  Catch:
+                    - ErrorEquals: ["States.ALL"]
+                      ResultPath: "$.error"
+                      Next: CorridorBuildFailed
+                  End: true
+                CorridorBuildFailed:
+                  Type: Pass
+                  Parameters:
+                    status: "FAILED"
+                    corridorId.$: "$"
                   End: true
             End: true
       Policies:
@@ -124,10 +149,22 @@ Resources:
       MemorySize: 512
       Timeout: 30
       Policies:
-        - S3CrudPolicy:
-            BucketName: !Ref ThawLineArtifactsBucket
-        - DynamoDBWritePolicy:
-            TableName: !Ref ThawLineCacheTable
+        - Statement:
+            - Sid: ReadHorizonsPrefix
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ThawLineArtifactsBucket.Arn}/horizons/*"
+            - Sid: WritePublicPayloadsPrefix
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ThawLineArtifactsBucket.Arn}/public/*"
+            - Sid: PutDailyBakeCacheItem
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt ThawLineCacheTable.Arn
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
@@ -183,6 +220,12 @@ Resources:
           - OPTIONS
         AllowHeaders:
           - Content-Type
+        ExposeHeaders:
+          - x-thawline-cache
+          - x-thawline-source
+          - x-thawline-compute-ms
+          - x-thawline-corridor-points
+          - apigw-requestid
         MaxAge: 600
 
   DateQueryLambda:
@@ -200,10 +243,18 @@ Resources:
             Path: /corridor/{id}
             Method: GET
       Policies:
-        - S3ReadPolicy:
-            BucketName: !Ref ThawLineArtifactsBucket
-        - DynamoDBCrudPolicy:
-            TableName: !Ref ThawLineCacheTable
+        - Statement:
+            - Sid: ReadHorizonsPrefix
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ThawLineArtifactsBucket.Arn}/horizons/*"
+            - Sid: ReadWriteDateQueryCache
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt ThawLineCacheTable.Arn
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
@@ -213,7 +264,7 @@ Resources:
         EntryPoints:
           - index.ts
 
-  # 7. CloudFront Distribution with Origin Access Control (OAC)
+  # 7. CloudFront Distribution with Origin Access Control (OAC) + Exposed Edge Telemetry Headers
   ThawLineCloudFrontOAC:
     Type: AWS::CloudFront::OriginAccessControl
     Properties:
@@ -222,6 +273,32 @@ Resources:
         OriginAccessControlOriginType: s3
         SigningBehavior: always
         SigningProtocol: sigv4
+
+  ThawLineResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: ThawLine-CORS-Expose-Edge-Headers
+        Comment: "Exposes real CloudFront cache and POP headers to browser telemetry inspector"
+        CorsConfig:
+          AccessControlAllowCredentials: false
+          AccessControlAllowHeaders:
+            Items: ["*"]
+          AccessControlAllowMethods:
+            Items: [GET, HEAD, OPTIONS]
+          AccessControlAllowOrigins:
+            Items:
+              - !Ref FrontendOrigin
+          AccessControlExposeHeaders:
+            Items:
+              - x-cache
+              - x-amz-cf-pop
+              - x-amz-cf-id
+              - x-thawline-source
+              - x-thawline-compute-ms
+              - x-thawline-corridor-points
+          AccessControlMaxAgeSec: 600
+          OriginOverride: true
 
   ThawLineDistribution:
     Type: AWS::CloudFront::Distribution
@@ -242,8 +319,7 @@ Resources:
           Compress: true
           # AWS Managed CachingOptimized Policy
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-          # AWS Managed CORS-S3Origin Response Headers Policy
-          ResponseHeadersPolicyId: 60669652-455b-4ae9-85a4-c4c02393f86c
+          ResponseHeadersPolicyId: !Ref ThawLineResponseHeadersPolicy
 
   # Bucket Policy allowing ONLY this CloudFront distribution to read /public/*
   ThawLineBucketPolicy:

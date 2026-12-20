@@ -29,6 +29,11 @@ export interface FetchDemOptions {
 
 export function decodeTerrariumPng(buffer: Buffer | Uint8Array): Float32Array {
   const png = PNG.sync.read(Buffer.from(buffer));
+  if (png.width !== TILE_SIZE || png.height !== TILE_SIZE) {
+    throw new Error(
+      `Unexpected Terrarium PNG dimensions ${png.width}x${png.height}; expected ${TILE_SIZE}x${TILE_SIZE}`,
+    );
+  }
   const out = new Float32Array(TILE_SIZE * TILE_SIZE);
   const src = png.data;
 
@@ -39,17 +44,20 @@ export function decodeTerrariumPng(buffer: Buffer | Uint8Array): Float32Array {
       const r = src[idx]!;
       const g = src[idx + 1]!;
       const b = src[idx + 2]!;
-      out[y * TILE_SIZE + x] = r * 256 + g + b / 256 - 32768;
+      const elev = r * 256 + g + b / 256 - 32768;
+      out[y * TILE_SIZE + x] = Number.isFinite(elev) ? elev : Number.NaN;
     }
   }
   return out;
 }
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.floor(concurrency));
   const results = new Array<R>(items.length);
   let cursor = 0;
 
@@ -60,9 +68,37 @@ async function mapWithConcurrency<T, R>(
     }
   }
 
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, runner);
+  const workers = Array.from({ length: Math.min(limit, items.length) }, runner);
   await Promise.all(workers);
   return results;
+}
+
+async function fetchTileWithRetry(
+  url: string,
+  fetchImpl: typeof fetch,
+  attempts = 3,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
+      if (res.ok) return res;
+      // Only retry transient 429 / 5xx responses
+      if (res.status !== 429 && res.status < 500) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof Error && /^HTTP 4(?!29)/.test(err.message)) {
+        throw err;
+      }
+    }
+    if (attempt < attempts) {
+      await new Promise((resolve) => setTimeout(resolve, 150 * 2 ** (attempt - 1)));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 export async function fetchCorridorDemGrid(
@@ -90,8 +126,8 @@ export async function fetchCorridorDemGrid(
     if (p.lon > maxLon) maxLon = p.lon;
   }
 
-  const midLat = (minLat + maxLat) / 2;
-  const mpp = metersPerPixel(midLat, zoom);
+  const maxAbsLat = Math.max(Math.abs(minLat), Math.abs(maxLat));
+  const mpp = metersPerPixel(maxAbsLat, zoom);
   const padPx = Math.ceil(bufferMeters / mpp);
 
   const nw = latLonToWorldPixel(maxLat, minLon, zoom);
@@ -112,9 +148,13 @@ export async function fetchCorridorDemGrid(
 
   const tiles = await mapWithConcurrency(tileCoords, concurrency, async ({ tx, ty }) => {
     const url = `${baseUrl}/${zoom}/${tx}/${ty}.png`;
-    const res = await fetchImpl(url);
-    if (!res.ok) {
-      throw new Error(`Failed Terrarium tile ${zoom}/${tx}/${ty}: HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetchTileWithRetry(url, fetchImpl, 3);
+    } catch (err) {
+      throw new Error(
+        `Failed Terrarium tile ${zoom}/${tx}/${ty}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
     const buf = Buffer.from(await res.arrayBuffer());
     return { tx, ty, pixels: decodeTerrariumPng(buf) };

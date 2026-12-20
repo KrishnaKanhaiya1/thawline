@@ -36,6 +36,9 @@ const RAD2DEG = 180 / Math.PI;
 
 export function computeHorizonChunk(payload: WorkerPayload): Float32Array {
   const { grid, points, startIdx, endIdx, steps, stepMeters } = payload;
+  if (steps < 1 || stepMeters <= 0) {
+    throw new Error(`Invalid ray-march params: steps=${steps}, stepMeters=${stepMeters}`);
+  }
   const count = endIdx - startIdx;
   const out = new Float32Array(count * BEARING_COUNT);
 
@@ -88,12 +91,21 @@ export function computeHorizonChunk(payload: WorkerPayload): Float32Array {
 
 if (!isMainThread && parentPort) {
   const result = computeHorizonChunk(workerData as WorkerPayload);
-  parentPort.postMessage(result, [result.buffer]);
+  const transfer = result.buffer instanceof ArrayBuffer ? [result.buffer] : [];
+  parentPort.postMessage(result, transfer);
 }
 
 function runWorkerChunk(payload: WorkerPayload): Promise<Float32Array> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), {
+    const workerEntry =
+      typeof __filename === 'string' && __filename.endsWith('.js')
+        ? __filename
+        : null;
+    if (!workerEntry) {
+      resolve(computeHorizonChunk(payload));
+      return;
+    }
+    const worker = new Worker(workerEntry, {
       workerData: payload,
     });
     worker.once('message', (buf: Float32Array) => resolve(buf));

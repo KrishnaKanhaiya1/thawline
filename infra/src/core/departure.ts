@@ -4,6 +4,7 @@ import { type LatLon, haversineMeters } from './tileMath.js';
 
 export interface OvernightWeather {
   minTempC: number;
+  minDewPointC?: number | null;
   maxPrecipMm: number;
   freezeRiskActive: boolean;
 }
@@ -16,6 +17,8 @@ export interface CorridorPointReport {
   elevationM: number;
   schedule: SolarSchedule;
   freezeRisk: boolean;
+  neverClears: boolean;
+  maxRidgeDeg: number;
 }
 
 export interface DepartureRecommendation {
@@ -25,6 +28,7 @@ export interface DepartureRecommendation {
   recommendedDepartureMin: number | null;
   recommendedDeparture: string | null;
   controllingPointIndex: number | null;
+  alwaysShadedCount: number;
   points: CorridorPointReport[];
 }
 
@@ -39,23 +43,26 @@ export async function fetchOvernightWeather(
     `&hourly=temperature_2m,dew_point_2m,precipitation` +
     `&timezone=Asia%2FKolkata&start_date=${dateIso}&end_date=${dateIso}`;
 
-  const res = await fetchImpl(url);
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(8_000) });
   if (!res.ok) {
     throw new Error(`Open-Meteo request failed: HTTP ${res.status}`);
   }
   const json = (await res.json()) as {
     hourly?: {
       time?: string[];
-      temperature_2m?: number[];
-      precipitation?: number[];
+      temperature_2m?: Array<number | null>;
+      dew_point_2m?: Array<number | null>;
+      precipitation?: Array<number | null>;
     };
   };
 
   const times = json.hourly?.time ?? [];
   const temps = json.hourly?.temperature_2m ?? [];
+  const dewPoints = json.hourly?.dew_point_2m ?? [];
   const precips = json.hourly?.precipitation ?? [];
 
   let minTempC = Infinity;
+  let minDewPointC = Infinity;
   let maxPrecipMm = 0;
 
   for (let i = 0; i < times.length; i++) {
@@ -63,20 +70,36 @@ export async function fetchOvernightWeather(
     // Overnight window: 20:00..07:00 IST
     if (hour >= 20 || hour <= 7) {
       const temp = temps[i];
+      const dew = dewPoints[i];
       const precip = precips[i] ?? 0;
-      if (typeof temp === 'number' && temp < minTempC) minTempC = temp;
-      if (typeof precip === 'number' && precip > maxPrecipMm) maxPrecipMm = precip;
+      if (typeof temp === 'number' && Number.isFinite(temp) && temp < minTempC) {
+        minTempC = temp;
+      }
+      if (typeof dew === 'number' && Number.isFinite(dew) && dew < minDewPointC) {
+        minDewPointC = dew;
+      }
+      if (typeof precip === 'number' && Number.isFinite(precip) && precip > maxPrecipMm) {
+        maxPrecipMm = precip;
+      }
     }
   }
 
   if (!Number.isFinite(minTempC)) {
-    minTempC = temps.length ? Math.min(...temps) : 0;
+    const validTemps = temps.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    minTempC = validTemps.length ? Math.min(...validTemps) : 0;
   }
 
+  const resolvedDewPoint = Number.isFinite(minDewPointC) ? minDewPointC : null;
   const freezeRiskActive =
     minTempC <= 1.0 || (minTempC <= 2.5 && maxPrecipMm > 0.2);
 
-  return { minTempC, maxPrecipMm, freezeRiskActive };
+  return { minTempC, minDewPointC: resolvedDewPoint, maxPrecipMm, freezeRiskActive };
+}
+
+/** Deterministic safe departure minute for a bend at km clearing at clearMin. */
+export function departureMinuteForBend(km: number, clearMin: number, speedKmh: number): number {
+  const safeSpeed = Math.max(5, speedKmh);
+  return Math.round(clearMin - (km / safeSpeed) * 60);
 }
 
 export function recommendDeparture(
@@ -85,9 +108,11 @@ export function recommendDeparture(
   weather: OvernightWeather,
   speedKmh = 35,
 ): DepartureRecommendation {
+  const safeSpeed = Math.max(5, speedKmh);
   let cumulativeM = 0;
   let maxDepartureMin: number | null = null;
   let controllingPointIndex: number | null = null;
+  let alwaysShadedCount = 0;
 
   const points: CorridorPointReport[] = horizons.map((h, i) => {
     if (i > 0) {
@@ -98,15 +123,26 @@ export function recommendDeparture(
     }
     const km = cumulativeM / 1000;
     const schedule = computeSolarSchedule(h, dateIso);
-    const freezeRisk = weather.freezeRiskActive && schedule.firstSunMin !== null;
+    const neverClears = schedule.firstSunMin === null;
+    if (neverClears) alwaysShadedCount++;
+
+    // Permanent winter ravine shade on a freezing day IS a freeze risk.
+    const freezeRisk = weather.freezeRiskActive;
+
+    let maxRidgeDeg = 0;
+    for (let b = 0; b < h.horizonDeg.length; b++) {
+      const ang = h.horizonDeg[b]!;
+      if (Number.isFinite(ang) && ang > maxRidgeDeg) maxRidgeDeg = ang;
+    }
 
     if (freezeRisk && schedule.firstSunMin !== null) {
-      const travelMin = (km / speedKmh) * 60;
-      const candidateDepMin = Math.round(schedule.firstSunMin - travelMin);
+      const candidateDepMin = departureMinuteForBend(km, schedule.firstSunMin, safeSpeed);
       if (maxDepartureMin === null || candidateDepMin > maxDepartureMin) {
         maxDepartureMin = candidateDepMin;
         controllingPointIndex = i;
       }
+    } else if (freezeRisk && neverClears && controllingPointIndex === null) {
+      controllingPointIndex = i;
     }
 
     return {
@@ -117,16 +153,19 @@ export function recommendDeparture(
       elevationM: h.elevationM,
       schedule,
       freezeRisk,
+      neverClears,
+      maxRidgeDeg,
     };
   });
 
   return {
     dateIso,
-    speedKmh,
+    speedKmh: safeSpeed,
     weather,
     recommendedDepartureMin: maxDepartureMin,
     recommendedDeparture: formatMinutesAsIst(maxDepartureMin),
     controllingPointIndex,
+    alwaysShadedCount,
     points,
   };
 }

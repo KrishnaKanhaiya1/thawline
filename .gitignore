@@ -1,9 +1,11 @@
 # AWS SAM build artifacts
 .aws-sam/
 
-# Node / TypeScript
+# Node / TypeScript / Next.js
 node_modules/
 dist/
+.next/
+out/
 *.tsbuildinfo
 npm-debug.log*
 

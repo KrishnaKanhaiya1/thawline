@@ -34,7 +34,7 @@ export const CORRIDORS: Record<string, CorridorConfig> = {
       { lat: 31.0979, lon: 77.2678 }, // Kufri
       { lat: 31.1125, lon: 77.3110 }, // Fagu
       { lat: 31.1214, lon: 77.3568 }, // Theog
-      { lat: 31.1845, lon: 77.4190 }, // Matiana
+      { lat: 31.2102, lon: 77.4056 }, // Matiana (NH-5 village ridge, ~2,431 m)
       { lat: 31.2578, lon: 77.4601 }, // Narkanda
     ],
   },
@@ -93,15 +93,41 @@ export function hydrateHorizons(file: StoredHorizonFile): PointHorizon[] {
   }));
 }
 
-/** Compact <50 KB payload for CloudFront & API Gateway */
+export function isValidCorridorId(id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(CORRIDORS, id);
+}
+
+/**
+ * Compact <20 KB (raw) / <5 KB (gzipped) payload for CloudFront & API Gateway.
+ * Additive fields (weather.dewPointMinC, horizonProfiles, point.morningShadeHours,
+ * point.maxRidgeDeg) preserve 100% backward compatibility with live v1 consumers.
+ */
 export function buildPublicPayload(
   corridor: StoredHorizonFile,
   rec: DepartureRecommendation,
+  horizons?: PointHorizon[],
 ) {
   const firstPt = rec.points[0];
   const timeSlots = (firstPt?.schedule.timesMinutes ?? []).map(
     (m) => formatMinutesAsIst(m) ?? '00:00',
   );
+
+  // Include real 72-bearing horizon skyline for the critical bottleneck bend + key checkpoints.
+  const horizonProfiles: Record<string, number[]> = {};
+  if (horizons && horizons.length > 0) {
+    const keyIndices = new Set<number>([0, Math.floor(horizons.length / 2), horizons.length - 1]);
+    if (rec.controllingPointIndex !== null && rec.controllingPointIndex >= 0 && rec.controllingPointIndex < horizons.length) {
+      keyIndices.add(rec.controllingPointIndex);
+    }
+    for (const idx of keyIndices) {
+      const h = horizons[idx];
+      if (h) {
+        horizonProfiles[String(idx)] = Array.from(h.horizonDeg, (v) =>
+          Number((Number.isFinite(v) ? v : 0).toFixed(1)),
+        );
+      }
+    }
+  }
 
   return {
     corridorId: corridor.corridorId,
@@ -110,6 +136,9 @@ export function buildPublicPayload(
     generatedAt: new Date().toISOString(),
     weather: {
       overnightMinTempC: Number(rec.weather.minTempC.toFixed(1)),
+      ...(typeof rec.weather.minDewPointC === 'number'
+        ? { dewPointMinC: Number(rec.weather.minDewPointC.toFixed(1)) }
+        : {}),
       precipMm: Number(rec.weather.maxPrecipMm.toFixed(2)),
       frostRisk: rec.weather.freezeRiskActive ? 'HIGH' : 'LOW',
     },
@@ -117,6 +146,7 @@ export function buildPublicPayload(
       leaveAt: rec.recommendedDeparture,
       speedKmh: rec.speedKmh,
       controllingPointIndex: rec.controllingPointIndex,
+      alwaysShadedCount: rec.alwaysShadedCount,
     },
     timeSlots,
     points: rec.points.map((p) => ({
@@ -128,7 +158,11 @@ export function buildPublicPayload(
       firstSun: p.schedule.firstSun,
       lastSun: p.schedule.lastSun,
       freezeRisk: p.freezeRisk,
+      neverClears: p.neverClears,
+      morningShadeHours: Number(p.schedule.morningShadeHours.toFixed(2)),
+      maxRidgeDeg: Number(p.maxRidgeDeg.toFixed(1)),
       sunlitMask: Array.from(p.schedule.sunlitMask).join(''),
     })),
+    ...(Object.keys(horizonProfiles).length > 0 ? { horizonProfiles } : {}),
   };
 }
