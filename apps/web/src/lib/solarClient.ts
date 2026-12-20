@@ -1,14 +1,10 @@
 import SunCalc from 'suncalc';
 import type { CorridorPayload, CorridorPoint } from './schema';
-import { formatMinutesAsIst, parseTimeToMinutes } from './format';
+import { formatMinutes12h, formatMinutesAsIst, parseTimeToMinutes } from './format';
 
 const RAD2DEG = 180 / Math.PI;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
-/**
- * Converts SunCalc South-based clockwise azimuth (rad) to true-North
- * compass bearing in [0, 360). Matches @thawline/core solar.ts identically.
- */
 export function sunCalcAzimuthToCompassDeg(azimuthRad: number): number {
   return (((azimuthRad * RAD2DEG) + 180) % 360 + 360) % 360;
 }
@@ -52,17 +48,15 @@ export function getSunriseIstMinutes(dateIso: string, lat: number, lon: number):
 
 export interface SpeedOptimizationResult {
   recommendedDepartureMin: number | null;
-  recommendedDeparture: string | null;
+  recommendedDeparture24: string | null;
+  recommendedDeparture12: string | null;
   controllingPointIndex: number | null;
   lastBendClearsMin: number | null;
-  lastBendClears: string | null;
+  lastBendClears24: string | null;
+  lastBendClears12: string | null;
   alwaysShadedCount: number;
 }
 
-/**
- * Pure client-side recalculation of safe departure time for any selected hill speed.
- * Zero API roundtrip — matches @thawline/core departure.ts formula identically.
- */
 export function computeDepartureForSpeed(
   payload: CorridorPayload,
   speedKmh: number,
@@ -95,17 +89,18 @@ export function computeDepartureForSpeed(
     }
   }
 
-  // Fallback to backend's controlling index if no freeze bends exist
   if (controllingPointIndex === null && payload.recommendation.controllingPointIndex !== null) {
     controllingPointIndex = payload.recommendation.controllingPointIndex;
   }
 
   return {
     recommendedDepartureMin: maxDepartureMin,
-    recommendedDeparture: maxDepartureMin !== null ? formatMinutesAsIst(maxDepartureMin) : null,
+    recommendedDeparture24: maxDepartureMin !== null ? formatMinutesAsIst(maxDepartureMin) : null,
+    recommendedDeparture12: maxDepartureMin !== null ? formatMinutes12h(maxDepartureMin) : null,
     controllingPointIndex,
     lastBendClearsMin,
-    lastBendClears: lastBendClearsMin !== null ? formatMinutesAsIst(lastBendClearsMin) : null,
+    lastBendClears24: lastBendClearsMin !== null ? formatMinutesAsIst(lastBendClearsMin) : null,
+    lastBendClears12: lastBendClearsMin !== null ? formatMinutes12h(lastBendClearsMin) : null,
     alwaysShadedCount,
   };
 }
@@ -139,4 +134,28 @@ export function computePointMorningShadeHours(
   const endMin = parseTimeToMinutes(timeSlots[timeSlots.length - 1] ?? '16:30');
   if (!point.firstSun) return (endMin - startMin) / 60;
   return Math.max(0, (parseTimeToMinutes(point.firstSun) - startMin) / 60);
+}
+
+/**
+ * Simulates a real drive starting at `departMin` and counts how many road points
+ * are still in shade (or icy shade when freeze risk is active) as the car arrives.
+ */
+export function simulateShadedBendsForDeparture(
+  payload: CorridorPayload,
+  departMin: number,
+  speedKmh: number,
+): { icyCount: number; shadedCount: number } {
+  const safeSpeed = Math.max(5, speedKmh);
+  let icyCount = 0;
+  let shadedCount = 0;
+
+  for (const pt of payload.points) {
+    const arriveMin = departMin + (pt.km / safeSpeed) * 60;
+    const slot = getSlotIndexForMinutes(payload.timeSlots, arriveMin);
+    if (pt.sunlitMask[slot] !== '1') {
+      shadedCount++;
+      if (pt.freezeRisk) icyCount++;
+    }
+  }
+  return { icyCount, shadedCount };
 }

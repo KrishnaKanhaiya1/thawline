@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, ArrowRight, CheckCircle2, RefreshCw } from 'lucide-react';
-import { CORRIDOR_META_MAP, type CorridorId } from '@/lib/corridors';
-import { fetchCorridorData } from '@/lib/api';
-import type { CorridorPayload, CorridorPoint, FetchTelemetry } from '@/lib/schema';
+import { CORRIDOR_LIST, CORRIDOR_META_MAP, type CorridorId } from '@/lib/corridors';
+import { fetchCorridorData, prefetchCorridor, readCachedCorridor } from '@/lib/api';
+import type { CorridorFetchResult, CorridorPoint } from '@/lib/schema';
 import {
   computeDepartureForSpeed,
   getSlotIndexForMinutes,
@@ -17,56 +17,59 @@ import {
   type HorizonResult,
 } from '@/lib/clientHorizon';
 import { interpolateCorridorAtKm, type InterpolatedVehicle } from '@/lib/routeGeometry';
-import { formatMinutesAsIst, parseTimeToMinutes, todayIstIso } from '@/lib/format';
+import { formatHhmm12h, formatMinutes12h, parseTimeToMinutes, todayIstIso } from '@/lib/format';
 import { MountainMap, type CameraPreset } from './MountainMap';
 import { HeroDirective } from './HeroDirective';
-import { HorizonSkylinePip } from './HorizonSkylinePip';
+import { RidgeShadowCard } from './RidgeShadowCard';
 import { TimelineDock } from './TimelineDock';
 import { HairpinInspector } from './HairpinInspector';
 import { AwsProofModal } from './AwsProofModal';
+import { PhoneCardModal } from './PhoneCardModal';
 
 interface DriveIntercept {
   km: number;
   arriveMin: number;
   clearsAt: string | null;
-  pointIndex: number;
 }
 
 interface DriveSession {
   active: boolean;
   departMin: number;
-  elapsedSimMin: number;
   intercept: DriveIntercept | null;
   completedClean: boolean;
   vehicle: InterpolatedVehicle | null;
+  currentlyIcy: boolean;
 }
 
 const INITIAL_DRIVE: DriveSession = {
   active: false,
-  departMin: 7 * 60,
-  elapsedSimMin: 0,
+  departMin: 8 * 60 + 30,
   intercept: null,
   completedClean: false,
   vehicle: null,
+  currentlyIcy: false,
 };
+
+function isCorridorId(val: string | null): val is CorridorId {
+  return val === 'manali-atal-tunnel' || val === 'kufri-narkanda' || val === 'tangmarg-gulmarg';
+}
 
 export function ThawLineApp() {
   const [corridorId, setCorridorId] = useState<CorridorId>('manali-atal-tunnel');
   const [selectedDate, setSelectedDate] = useState<string>(() => todayIstIso());
   const [speedKmh, setSpeedKmh] = useState<number>(35);
 
-  const [payload, setPayload] = useState<CorridorPayload | null>(null);
-  const [telemetry, setTelemetry] = useState<FetchTelemetry | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  // Atomic corridor state so Hero, Ridge Shadow, Markers, and Route NEVER mismatch for even 1 frame
+  const [activeCorridor, setActiveCorridor] = useState<CorridorFetchResult | null>(null);
+  const [fetchingDate, setFetchingDate] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Opening demo moment: 08:30 IST splits the valley vividly between sunlit emerald and shaded crimson
   const [currentMinutes, setCurrentMinutes] = useState<number>(8 * 60 + 30);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [proofOpen, setProofOpen] = useState<boolean>(false);
+  const [phoneCardOpen, setPhoneCardOpen] = useState<boolean>(false);
 
-  const [approachTrigger, setApproachTrigger] = useState<number>(0);
   const [cameraPreset, setCameraPreset] = useState<{ preset: CameraPreset; seq: number }>({
     preset: 'valley',
     seq: 0,
@@ -76,68 +79,90 @@ export function ThawLineApp() {
   const [horizon, setHorizon] = useState<HorizonResult | null>(null);
   const [horizonLoading, setHorizonLoading] = useState<boolean>(false);
   const [drive, setDrive] = useState<DriveSession>(INITIAL_DRIVE);
-  const [revealProgressKm, setRevealProgressKm] = useState<number | undefined>(undefined);
 
   const playRafRef = useRef<number | null>(null);
   const driveRafRef = useRef<number | null>(null);
-  const revealRafRef = useRef<number | null>(null);
+  const reqTokenRef = useRef(0);
 
-  const meta = CORRIDOR_META_MAP[corridorId];
+  // Hydrate URL share params (?corridor=...&date=...&speed=...) once on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const c = params.get('corridor');
+    const d = params.get('date');
+    const s = Number(params.get('speed'));
+    if (isCorridorId(c)) setCorridorId(c);
+    if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) setSelectedDate(d);
+    if ([20, 25, 35, 45].includes(s)) setSpeedKmh(s);
+  }, []);
 
-  // Fetch corridor data from live CloudFront (today IST) or API Gateway (custom dates)
-  const loadCorridor = useCallback(async (id: CorridorId, dateIso: string) => {
-    if (driveRafRef.current !== null) {
-      cancelAnimationFrame(driveRafRef.current);
-      driveRafRef.current = null;
-    }
+  const stopLoops = useCallback(() => {
     if (playRafRef.current !== null) {
       cancelAnimationFrame(playRafRef.current);
       playRafRef.current = null;
     }
-    setLoading(true);
-    setError(null);
-    setDrive(INITIAL_DRIVE);
-    setIsPlaying(false);
-    setSelectedPointIndex(null);
-    try {
-      const res = await fetchCorridorData(id, dateIso);
-      setPayload(res.payload);
-      setTelemetry(res.telemetry);
-      setSpeedKmh(Math.round(res.payload.recommendation.speedKmh));
-      // Reset slider to vivid mid-sunrise shadow split when switching corridor/date
-      setCurrentMinutes(8 * 60 + 30);
-
-      // Smooth route draw-in choreography on load
-      const totalKm = res.payload.points[res.payload.points.length - 1]?.km ?? 15;
-      if (revealRafRef.current !== null) cancelAnimationFrame(revealRafRef.current);
-      const t0 = performance.now();
-      const durationMs = 1550;
-      const tick = (now: number) => {
-        const p = Math.min(1, (now - t0) / durationMs);
-        const eased = 1 - Math.pow(1 - p, 3);
-        setRevealProgressKm(p < 1 ? totalKm * eased : undefined);
-        if (p < 1) {
-          revealRafRef.current = requestAnimationFrame(tick);
-        } else {
-          revealRafRef.current = null;
-        }
-      };
-      revealRafRef.current = requestAnimationFrame(tick);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load live AWS corridor data.');
-    } finally {
-      setLoading(false);
+    if (driveRafRef.current !== null) {
+      cancelAnimationFrame(driveRafRef.current);
+      driveRafRef.current = null;
     }
   }, []);
 
+  // Cache-first corridor loader (ZERO blank black flash on switch!)
+  const loadCorridor = useCallback(
+    async (id: CorridorId, dateIso: string) => {
+      stopLoops();
+      setIsPlaying(false);
+      setDrive(INITIAL_DRIVE);
+      setSelectedPointIndex(null);
+      setError(null);
+
+      const token = ++reqTokenRef.current;
+      const cached = readCachedCorridor(id, dateIso);
+      if (cached) {
+        setActiveCorridor(cached);
+        setSpeedKmh(Math.round(cached.payload.recommendation.speedKmh));
+        setFetchingDate(false);
+      } else {
+        setFetchingDate(true);
+      }
+
+      try {
+        const fresh = await fetchCorridorData(id, dateIso);
+        if (reqTokenRef.current !== token) return;
+        setActiveCorridor(fresh);
+        if (!cached) {
+          setSpeedKmh(Math.round(fresh.payload.recommendation.speedKmh));
+        }
+      } catch (e) {
+        if (reqTokenRef.current !== token) return;
+        if (!cached) {
+          setError(e instanceof Error ? e.message : 'Unable to reach live AWS data.');
+        }
+      } finally {
+        if (reqTokenRef.current === token) {
+          setFetchingDate(false);
+        }
+      }
+    },
+    [stopLoops],
+  );
+
+  // Load active corridor + quietly prefetch the other 2 corridors immediately
   useEffect(() => {
-    loadCorridor(corridorId, selectedDate);
-    return () => {
-      if (revealRafRef.current !== null) cancelAnimationFrame(revealRafRef.current);
-    };
+    void loadCorridor(corridorId, selectedDate);
+    for (const c of CORRIDOR_LIST) {
+      if (c.id !== corridorId) {
+        prefetchCorridor(c.id, selectedDate);
+      }
+    }
   }, [corridorId, selectedDate, loadCorridor]);
 
-  // Client-side instant speed recalculation (zero API roundtrip)
+  // Only show data belonging strictly to the currently selected corridorId
+  const meta = CORRIDOR_META_MAP[corridorId];
+  const payload = activeCorridor?.payload.corridorId === corridorId ? activeCorridor.payload : null;
+  const telemetry =
+    activeCorridor?.payload.corridorId === corridorId ? activeCorridor.telemetry : null;
+
   const optimization = useMemo(
     () => (payload ? computeDepartureForSpeed(payload, speedKmh) : null),
     [payload, speedKmh],
@@ -158,23 +183,22 @@ export function ThawLineApp() {
   }, [payload, selectedPointIndex]);
 
   const pipPoint = selectedPoint ?? bottleneckPoint;
-  const isPipBottleneck =
-    Boolean(pipPoint && bottleneckPoint && pipPoint.index === bottleneckPoint.index);
+  const isPipBottleneck = Boolean(
+    pipPoint && bottleneckPoint && pipPoint.index === bottleneckPoint.index,
+  );
 
-  // Load real 72-bearing horizon skyline (Lambda payload first, else live AWS Terrarium DEM client ray-march)
+  // Load real 72-bearing mountain skyline profile
   useEffect(() => {
     if (!payload || !pipPoint) {
       setHorizon(null);
       return;
     }
-
     const baked = payload.horizonProfiles?.[String(pipPoint.index)];
     if (baked && baked.length === 72) {
       setHorizon(summarizeHorizon(baked, 'lambda-baked'));
       setHorizonLoading(false);
       return;
     }
-
     let cancelled = false;
     setHorizonLoading(true);
     computeClientHorizonFromTerrarium(pipPoint.lat, pipPoint.lon)
@@ -187,7 +211,6 @@ export function ThawLineApp() {
       .finally(() => {
         if (!cancelled) setHorizonLoading(false);
       });
-
     return () => {
       cancelled = true;
     };
@@ -199,12 +222,12 @@ export function ThawLineApp() {
   );
 
   const sunriseMin = useMemo(() => {
-    const lat = meta.valleyCamera.center[1];
-    const lon = meta.valleyCamera.center[0];
+    const lat = payload?.points[0]?.lat ?? meta.fallbackBounds[0][1];
+    const lon = payload?.points[0]?.lon ?? meta.fallbackBounds[0][0];
     return getSunriseIstMinutes(selectedDate, lat, lon);
-  }, [meta, selectedDate]);
+  }, [payload, meta, selectedDate]);
 
-  // Sunrise Sweep playback loop (06:15 -> 11:30 IST in ~9s, 60fps smooth)
+  // Play Sunrise sweep: 06:30 -> 11:30 AM in ~9s
   useEffect(() => {
     if (!isPlaying) {
       if (playRafRef.current !== null) {
@@ -213,17 +236,16 @@ export function ThawLineApp() {
       }
       return;
     }
-    const startM = 6 * 60 + 15;
+    const startM = 6 * 60 + 30;
     const endM = 11 * 60 + 30;
     const fromM = currentMinutes >= endM - 2 || currentMinutes < startM ? startM : currentMinutes;
-    const totalDurationMs = ((endM - fromM) / (endM - startM)) * 9000;
+    const durationMs = ((endM - fromM) / (endM - startM)) * 9000;
     const t0 = performance.now();
 
     const step = (now: number) => {
-      const progress = Math.min(1, (now - t0) / Math.max(400, totalDurationMs));
-      const m = fromM + (endM - fromM) * progress;
-      setCurrentMinutes(Math.round(m));
-      if (progress < 1) {
+      const p = Math.min(1, (now - t0) / Math.max(400, durationMs));
+      setCurrentMinutes(Math.round(fromM + (endM - fromM) * p));
+      if (p < 1) {
         playRafRef.current = requestAnimationFrame(step);
       } else {
         setIsPlaying(false);
@@ -231,7 +253,6 @@ export function ThawLineApp() {
       }
     };
     playRafRef.current = requestAnimationFrame(step);
-
     return () => {
       if (playRafRef.current !== null) {
         cancelAnimationFrame(playRafRef.current);
@@ -241,17 +262,16 @@ export function ThawLineApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
 
-  // Launch Drive Simulator at any departure minute
   const launchDrive = useCallback(
     (departMin: number) => {
       if (!payload) return;
-      if (driveRafRef.current !== null) cancelAnimationFrame(driveRafRef.current);
+      stopLoops();
       setIsPlaying(false);
       setSelectedPointIndex(null);
 
       const totalKm = payload.points[payload.points.length - 1]?.km ?? 10;
       const totalDriveSimMin = (totalKm / Math.max(5, speedKmh)) * 60;
-      const animDurationMs = 7800;
+      const animDurationMs = 7400;
       const startTs = performance.now();
 
       const firstSlotMin = parseTimeToMinutes(payload.timeSlots[0] ?? '06:00');
@@ -264,10 +284,10 @@ export function ThawLineApp() {
       setDrive({
         active: true,
         departMin,
-        elapsedSimMin: 0,
         intercept: null,
         completedClean: false,
         vehicle: interpolateCorridorAtKm(payload.points, 0),
+        currentlyIcy: false,
       });
 
       const tick = (now: number) => {
@@ -279,34 +299,27 @@ export function ThawLineApp() {
         const veh = interpolateCorridorAtKm(payload.points, km);
         const slot = getSlotIndexForMinutes(payload.timeSlots, clockMin);
         const nearPt = payload.points[Math.min(payload.points.length - 1, veh.pointIndex)];
+        const isIcyHere = Boolean(nearPt && nearPt.freezeRisk && nearPt.sunlitMask[slot] !== '1');
 
-        if (
-          !firstIntercept &&
-          nearPt &&
-          nearPt.freezeRisk &&
-          nearPt.sunlitMask[slot] !== '1'
-        ) {
+        if (!firstIntercept && isIcyHere && nearPt) {
           firstIntercept = {
             km: nearPt.km,
             arriveMin: Math.round(departMin + elapsedMin),
             clearsAt: nearPt.firstSun,
-            pointIndex: nearPt.index,
           };
         }
 
-        // Let the glowing puck visibly roll into the corridor before displaying the intercept alert
-        const showIntercept = firstIntercept && (elapsedMs >= 450 || km >= 0.45 || frac >= 1)
-          ? firstIntercept
-          : null;
+        const showIntercept =
+          firstIntercept && (elapsedMs >= 420 || km >= 0.45 || frac >= 1) ? firstIntercept : null;
 
         setCurrentMinutes(Math.round(clockMin));
         setDrive({
           active: frac < 1,
           departMin,
-          elapsedSimMin: elapsedMin,
           intercept: showIntercept,
           completedClean: frac >= 1 && firstIntercept === null,
           vehicle: veh,
+          currentlyIcy: isIcyHere,
         });
 
         if (frac < 1) {
@@ -318,71 +331,71 @@ export function ThawLineApp() {
 
       driveRafRef.current = requestAnimationFrame(tick);
     },
-    [payload, speedKmh],
+    [payload, speedKmh, stopLoops],
   );
-
-  const stopDrive = useCallback(() => {
-    if (driveRafRef.current !== null) {
-      cancelAnimationFrame(driveRafRef.current);
-      driveRafRef.current = null;
-    }
-    setDrive(INITIAL_DRIVE);
-  }, []);
 
   const handleToggleDrive = useCallback(() => {
     if (drive.active) {
-      stopDrive();
+      stopLoops();
+      setDrive(INITIAL_DRIVE);
     } else {
       launchDrive(currentMinutes);
     }
-  }, [drive.active, stopDrive, launchDrive, currentMinutes]);
+  }, [drive.active, stopLoops, launchDrive, currentMinutes]);
 
   const handleScrubMinutes = useCallback(
     (m: number) => {
       if (isPlaying) setIsPlaying(false);
-      if (drive.active) stopDrive();
+      if (drive.active) {
+        stopLoops();
+        setDrive(INITIAL_DRIVE);
+      }
       setCurrentMinutes(m);
     },
-    [isPlaying, drive.active, stopDrive],
+    [isPlaying, drive.active, stopLoops],
   );
-
-  const handleSelectCamera = useCallback((preset: CameraPreset) => {
-    setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }));
-  }, []);
 
   const handleInspectBottleneck = useCallback(() => {
     if (!bottleneckPoint) return;
     setSelectedPointIndex(bottleneckPoint.index);
-    setCameraPreset((prev) => ({ preset: 'bottleneck', seq: prev.seq + 1 }));
+    setFlyTarget((prev) => ({
+      lat: bottleneckPoint.lat,
+      lon: bottleneckPoint.lon,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
   }, [bottleneckPoint]);
 
   const handleFlyToPoint = useCallback((pt: CorridorPoint) => {
     setFlyTarget((prev) => ({ lat: pt.lat, lon: pt.lon, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
-  // Keyboard shortcuts: Space = Play/Pause sunrise sweep, Escape = close drawers
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (ev.code === 'Space') {
         ev.preventDefault();
-        if (drive.active) stopDrive();
+        if (drive.active) {
+          stopLoops();
+          setDrive(INITIAL_DRIVE);
+        }
         setIsPlaying((p) => !p);
       } else if (ev.key === 'Escape') {
         setSelectedPointIndex(null);
         setProofOpen(false);
+        setPhoneCardOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drive.active, stopDrive]);
+  }, [drive.active, stopLoops]);
 
-  const recommendedDepMin = optimization?.recommendedDepartureMin ?? null;
+  const leaveMin = optimization?.recommendedDepartureMin ?? null;
+  const leave12 = optimization?.recommendedDeparture12 ?? null;
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-obsidian">
-      {/* 100% Full-Bleed 3D Himalayan Terrain Map */}
+    <main className="relative h-screen w-screen overflow-hidden bg-[#132238]">
+      {/* Full-bleed Alpine Cinema 3D Mountain Map */}
       <MountainMap
         meta={meta}
         payload={payload}
@@ -392,17 +405,16 @@ export function ThawLineApp() {
         bottleneckPoint={bottleneckPoint}
         selectedPointIndex={selectedPointIndex}
         onSelectPoint={(idx) => setSelectedPointIndex(idx)}
-        approachTrigger={approachTrigger}
         cameraPreset={cameraPreset}
         flyTarget={flyTarget}
         driveVehicle={drive.vehicle}
-        driveIntercepted={Boolean(drive.intercept)}
-        revealProgressKm={revealProgressKm}
+        driveIsIcy={drive.currentlyIcy}
       />
 
-      {/* Top-Left Frameless Editorial Hero + Controls */}
+      {/* Surface 1: Top-Left Decision Card */}
       <HeroDirective
         corridorId={corridorId}
+        meta={meta}
         onSelectCorridor={(id) => {
           setCorridorId(id);
           setCameraPreset({ preset: 'valley', seq: 0 });
@@ -410,22 +422,25 @@ export function ThawLineApp() {
         selectedDate={selectedDate}
         onSelectDate={setSelectedDate}
         speedKmh={speedKmh}
-        onSelectSpeed={(s) => {
-          if (drive.active) stopDrive();
-          setSpeedKmh(s);
+        onSelectSpeed={(sp) => {
+          stopLoops();
+          setDrive(INITIAL_DRIVE);
+          setSpeedKmh(sp);
         }}
         payload={payload}
         telemetry={telemetry}
         optimization={optimization}
-        loading={loading}
-        onReplayApproach={() => setApproachTrigger((n) => n + 1)}
+        bottleneckPoint={bottleneckPoint}
+        currentMinutes={currentMinutes}
+        fetchingDate={fetchingDate}
+        onOpenPhoneCard={() => setPhoneCardOpen(true)}
         onOpenProof={() => setProofOpen(true)}
         onInspectBottleneck={handleInspectBottleneck}
       />
 
-      {/* Right Rail Flex Column: keeps HorizonSkylinePip + HairpinInspector strictly unclipped above TimelineDock */}
-      <div className="pointer-events-none fixed bottom-[144px] right-4 top-4 z-30 hidden w-[320px] flex-col gap-2.5 sm:right-6 sm:top-5 sm:flex">
-        <HorizonSkylinePip
+      {/* Surface 2: Right Rail (Ridge Shadow Check + Bend Inspector cleanly bounded >=16px above dock) */}
+      <div className="pointer-events-none fixed bottom-[162px] right-4 top-4 z-30 hidden w-[288px] flex-col gap-2.5 sm:right-6 sm:top-5 sm:flex">
+        <RidgeShadowCard
           point={pipPoint}
           dateIso={selectedDate}
           currentMinutes={currentMinutes}
@@ -441,14 +456,13 @@ export function ThawLineApp() {
           isBottleneck={Boolean(
             selectedPoint && bottleneckPoint && selectedPoint.index === bottleneckPoint.index,
           )}
-          horizon={isPipBottleneck || selectedPoint ? horizon : null}
+          horizon={horizon}
           onClose={() => setSelectedPointIndex(null)}
           onFlyHere={handleFlyToPoint}
-          onInspectBottleneck={handleInspectBottleneck}
         />
       </div>
 
-      {/* Mobile-only HairpinInspector drawer (below sm) */}
+      {/* Mobile Bend Inspector drawer */}
       <div className="sm:hidden">
         <HairpinInspector
           point={selectedPoint}
@@ -457,93 +471,94 @@ export function ThawLineApp() {
           isBottleneck={Boolean(
             selectedPoint && bottleneckPoint && selectedPoint.index === bottleneckPoint.index,
           )}
-          horizon={isPipBottleneck || selectedPoint ? horizon : null}
+          horizon={horizon}
           onClose={() => setSelectedPointIndex(null)}
           onFlyHere={handleFlyToPoint}
-          onInspectBottleneck={handleInspectBottleneck}
         />
       </div>
 
-      {/* Live Drive Simulator Intercept / Passage Banner (Flex-centered wrapper avoids Framer transform clash!) */}
-      <div className="pointer-events-none fixed bottom-[144px] left-0 right-0 z-30 flex justify-center px-3 sm:bottom-[142px]">
+      {/* Test Drive Live Intercept / Confirmation Banner (16px+ clear above dock) */}
+      <div className="pointer-events-none fixed bottom-[238px] left-0 right-0 z-30 flex justify-center px-3 sm:bottom-[162px]">
         <AnimatePresence>
           {(drive.intercept || drive.completedClean) && (
             <motion.div
-              key="drive-banner"
-              initial={{ opacity: 0, y: 12, scale: 0.97 }}
+              key="test-drive-banner"
+              initial={{ opacity: 0, y: 12, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 10, scale: 0.97 }}
-              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-              className={`glass-obsidian pointer-events-auto flex max-w-[min(780px,calc(100vw-1.5rem))] flex-wrap items-center justify-center gap-x-3 gap-y-1.5 rounded-2xl border px-4 py-2 font-mono text-[10px] sm:rounded-full ${
-                drive.intercept
-                  ? 'border-freeze/55 shadow-[0_0_32px_rgba(238,91,44,0.28)]'
-                  : 'border-sunlit/50 shadow-[0_0_32px_rgba(34,229,139,0.24)]'
+              exit={{ opacity: 0, y: 8, scale: 0.98 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className={`alpine-glass pointer-events-auto flex max-w-[min(760px,calc(100vw-24px))] flex-wrap items-center justify-center gap-3 rounded-2xl border px-4 py-2.5 text-[13px] sm:rounded-full ${
+                drive.intercept && drive.intercept.clearsAt !== null
+                  ? 'border-ice/55'
+                  : 'border-sun/55'
               }`}
             >
               {drive.intercept ? (
-                <>
-                  <span className="inline-flex items-center gap-1.5 font-medium uppercase tracking-[0.08em] text-[#FFB49A]">
-                    <AlertCircle className="h-3.5 w-3.5 text-freeze" />
-                    Freeze Zone Intercept · KM {drive.intercept.km.toFixed(2)}
+                drive.intercept.clearsAt === null ? (
+                  <span className="inline-flex items-center gap-2 font-medium text-amber-100">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-sun" />
+                    <span>
+                      Cleared sunlit bends · Canyon bend{' '}
+                      <span className="tabular font-mono font-semibold text-white">
+                        KM {drive.intercept.km.toFixed(1)}
+                      </span>{' '}
+                      stays shaded all day
+                    </span>
                   </span>
-                  <span className="tabular text-bone/85">
-                    Arrives {formatMinutesAsIst(drive.intercept.arriveMin)}
-                    {drive.intercept.clearsAt
-                      ? ` (shaded until ${drive.intercept.clearsAt})`
-                      : ' (shaded all day)'}
-                  </span>
-                  {recommendedDepMin !== null && (
-                    <button
-                      type="button"
-                      onClick={() => launchDrive(recommendedDepMin)}
-                      className="inline-flex items-center gap-1 rounded-full border border-sunlit/45 bg-sunlit/15 px-2.5 py-0.5 text-[9.5px] font-medium uppercase tracking-[0.06em] text-sunlit transition hover:bg-sunlit/25"
-                    >
-                      Re-run at {formatMinutesAsIst(recommendedDepMin)} IST
-                      <ArrowRight className="h-2.5 w-2.5" />
-                    </button>
-                  )}
-                </>
+                ) : (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[#E0F7FF]">
+                      <AlertCircle className="h-4 w-4 shrink-0 text-ice" />
+                      Hits icy shade at{' '}
+                      <span className="tabular font-mono font-semibold text-white">
+                        KM {drive.intercept.km.toFixed(1)}
+                      </span>{' '}
+                      (
+                      <span className="tabular font-mono">
+                        {formatMinutes12h(drive.intercept.arriveMin)}
+                      </span>
+                      {` · clears ${formatHhmm12h(drive.intercept.clearsAt)} ± 8 min`})
+                    </span>
+                    {leaveMin !== null && leave12 && (
+                      <button
+                        type="button"
+                        onClick={() => launchDrive(leaveMin)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1 text-[13px] font-semibold text-slate-950 transition hover:bg-amber-100"
+                      >
+                        Test {leave12} Departure
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </>
+                )
               ) : (
-                <>
-                  <span className="inline-flex items-center gap-1.5 font-medium uppercase tracking-[0.08em] text-sunlit">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    100% Sunlit Passage Confirmed
-                  </span>
-                  <span className="tabular text-bone/85">
-                    Departed {formatMinutesAsIst(drive.departMin)} IST · {speedKmh} km/h
-                  </span>
-                </>
+                <span className="inline-flex items-center gap-2 font-medium text-amber-100">
+                  <CheckCircle2 className="h-4 w-4 text-sun" />
+                  <span>0 icy bends hit · Sunlit passage confirmed</span>
+                </span>
               )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
-      {/* Honest Error Banner (if network / AWS fails) */}
-      {error && (
-        <div className="glass-obsidian fixed left-1/2 top-24 z-40 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-freeze/50 px-4 py-2.5 text-xs text-bone">
-          <AlertCircle className="h-4 w-4 text-freeze" />
+      {/* Honest error fallback if uncached corridor fails */}
+      {error && !payload && (
+        <div className="alpine-glass fixed left-1/2 top-6 z-40 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-ice/45 px-4 py-3 text-[13px] text-white">
+          <AlertCircle className="h-4 w-4 text-ice" />
           <span>{error}</span>
           <button
             type="button"
-            onClick={() => loadCorridor(corridorId, selectedDate)}
-            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-2 py-1 font-mono text-[10px] hover:bg-white/20"
+            onClick={() => void loadCorridor(corridorId, selectedDate)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-[12px] font-semibold text-slate-950"
           >
-            <RefreshCw className="h-3 w-3" />
+            <RefreshCw className="h-3.5 w-3.5" />
             Retry
           </button>
         </div>
       )}
 
-      {/* Subtle Loading Micro-Indicator when switching corridors/dates */}
-      {loading && payload && (
-        <div className="glass-pill fixed right-4 bottom-28 z-20 flex items-center gap-2 rounded-full px-3 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-ice sm:bottom-24 sm:right-6">
-          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-          Fetching AWS Data…
-        </div>
-      )}
-
-      {/* Bottom Floating Kinetic Timeline Scrubber Dock */}
+      {/* Surface 3: Bottom Playback & Test-Drive Dock */}
       <TimelineDock
         payload={payload}
         slotIndex={slotIndex}
@@ -551,19 +566,40 @@ export function ThawLineApp() {
         onScrubMinutes={handleScrubMinutes}
         isPlaying={isPlaying}
         onTogglePlay={() => {
-          if (drive.active) stopDrive();
+          if (drive.active) {
+            stopLoops();
+            setDrive(INITIAL_DRIVE);
+          }
           setIsPlaying((p) => !p);
         }}
         isDriving={drive.active}
         onToggleDrive={handleToggleDrive}
         sunriseMin={sunriseMin}
         optimization={optimization}
-        onSelectCamera={handleSelectCamera}
+        onSelectCamera={(preset) => setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }))}
         activeCamera={cameraPreset.preset}
       />
 
-      {/* AWS Cloud Proof & Scientific Scope Modal */}
-      <AwsProofModal open={proofOpen} onClose={() => setProofOpen(false)} telemetry={telemetry} />
+      {/* Modals */}
+      <AwsProofModal
+        open={proofOpen}
+        onClose={() => setProofOpen(false)}
+        telemetry={telemetry}
+        payload={payload}
+        bottleneckPoint={bottleneckPoint}
+        currentMinutes={currentMinutes}
+        selectedDate={selectedDate}
+      />
+      <PhoneCardModal
+        open={phoneCardOpen}
+        onClose={() => setPhoneCardOpen(false)}
+        meta={meta}
+        payload={payload}
+        optimization={optimization}
+        bottleneckPoint={bottleneckPoint}
+        selectedDate={selectedDate}
+        speedKmh={speedKmh}
+      />
     </main>
   );
 }

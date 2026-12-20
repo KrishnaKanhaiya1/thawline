@@ -5,14 +5,14 @@ import './globals.css';
 
 const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
-  weight: ['300', '400', '500', '600'],
+  weight: ['400', '500', '600', '700'],
   variable: '--font-space-grotesk',
   display: 'swap',
 });
 
 const inter = Inter({
   subsets: ['latin'],
-  weight: ['400', '500', '600'],
+  weight: ['400', '500', '600', '700'],
   variable: '--font-inter',
   display: 'swap',
 });
@@ -25,13 +25,13 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'ThawLine — Himalayan Solar-Shadow & Safe-Departure Engine',
+  title: 'ThawLine — See when Himalayan mountain roads get sun',
   description:
-    'Deterministic 3D topographic shadow mapping and safe-departure timing for Himalayan winter mountain corridors, powered by AWS Open Data Terrarium DEM, Step Functions, and CloudFront.',
+    'Know when steep mountain ridges release morning shade on Himalayan highways so you can leave after icy bends clear. Built on AWS Open Data 3D terrain.',
 };
 
 export const viewport: Viewport = {
-  themeColor: '#05070B',
+  themeColor: '#101D30',
   width: 'device-width',
   initialScale: 1,
 };
@@ -46,7 +46,7 @@ export default function RootLayout({
       lang="en"
       className={`${spaceGrotesk.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="font-sans antialiased bg-obsidian text-bone selection:bg-ice/30 selection:text-bone">
+      <body className="font-sans antialiased bg-alpine-bg text-slate-50 selection:bg-ice/30 selection:text-white">
         {children}
       </body>
     </html>

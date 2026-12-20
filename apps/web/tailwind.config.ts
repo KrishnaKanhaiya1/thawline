@@ -5,16 +5,21 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        obsidian: '#05070B',
-        bone: '#EEF2F6',
-        telemetry: '#8A96A3',
-        freeze: {
-          DEFAULT: '#EE5B2C',
-          glow: '#C52C20',
+        alpine: {
+          bg: '#0E1929',
+          sky: '#132238',
+          glass: 'rgba(11, 18, 30, 0.78)',
         },
-        shaded: '#F8A94F',
-        sunlit: '#22E58B',
-        ice: '#38E8FF',
+        ice: {
+          DEFAULT: '#38D4FF',
+          glow: '#0EA5E9',
+          severe: '#0284C7',
+        },
+        slateShade: '#94A3B8',
+        sun: {
+          DEFAULT: '#FFB020',
+          glow: '#F59E0B',
+        },
       },
       fontFamily: {
         display: ['var(--font-space-grotesk)', 'sans-serif'],

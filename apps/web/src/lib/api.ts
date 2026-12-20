@@ -1,4 +1,8 @@
-import { CorridorPayloadSchema, type CorridorFetchResult, type FetchTelemetry } from './schema';
+import {
+  CorridorPayloadSchema,
+  type CorridorFetchResult,
+  type FetchTelemetry,
+} from './schema';
 import type { CorridorId } from './corridors';
 import { todayIstIso } from './format';
 
@@ -10,6 +14,60 @@ export const API_GATEWAY_BASE =
   'https://phf9hhe20c.execute-api.us-east-1.amazonaws.com/prod';
 
 export const DEFAULT_SOLSTICE_DATE = '2026-12-21';
+
+const CACHE_PREFIX = 'thawline_cache_v2:';
+const memoryCache = new Map<string, CorridorFetchResult>();
+
+function cacheKey(corridorId: CorridorId, dateIso: string): string {
+  return `${CACHE_PREFIX}${corridorId}:${dateIso}`;
+}
+
+export function readCachedCorridor(
+  corridorId: CorridorId,
+  dateIso: string,
+): CorridorFetchResult | null {
+  const key = cacheKey(corridorId, dateIso);
+  const mem = memoryCache.get(key);
+  if (mem) return mem;
+
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsedJson = JSON.parse(raw) as CorridorFetchResult;
+    const valid = CorridorPayloadSchema.safeParse(parsedJson?.payload);
+    if (!valid.success) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+    const hydrated: CorridorFetchResult = {
+      payload: valid.data,
+      telemetry: {
+        ...parsedJson.telemetry,
+        servedFromOfflineCache: false,
+      },
+    };
+    memoryCache.set(key, hydrated);
+    return hydrated;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedCorridor(
+  corridorId: CorridorId,
+  dateIso: string,
+  result: CorridorFetchResult,
+): void {
+  const key = cacheKey(corridorId, dateIso);
+  memoryCache.set(key, result);
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(result));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 function readHeader(headers: Headers, name: string): string | null {
   const v = headers.get(name);
@@ -32,13 +90,17 @@ async function fetchAndValidate(
   const byteSize = new TextEncoder().encode(text).byteLength;
 
   if (!res.ok) {
-    throw new Error(`${sourceKind === 'cloudfront' ? 'CloudFront' : 'API Gateway'} returned HTTP ${res.status}`);
+    throw new Error(
+      `${sourceKind === 'cloudfront' ? 'CloudFront' : 'API Gateway'} returned HTTP ${res.status}`,
+    );
   }
 
   const raw = JSON.parse(text);
   const parsed = CorridorPayloadSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new Error(`Payload schema validation failed: ${parsed.error.issues[0]?.message ?? 'unknown'}`);
+    throw new Error(
+      `Schema check failed: ${parsed.error.issues[0]?.message ?? 'invalid payload'}`,
+    );
   }
 
   const xCache = readHeader(res.headers, 'x-cache');
@@ -48,13 +110,18 @@ async function fetchAndValidate(
   const thawlineSource = readHeader(res.headers, 'x-thawline-source');
   const thawlineComputeMs = readHeader(res.headers, 'x-thawline-compute-ms');
   const corsExposePresent = Boolean(
-    xCache || cfPop || thawlineCache || thawlineSource || readHeader(res.headers, 'access-control-expose-headers'),
+    xCache ||
+      cfPop ||
+      thawlineCache ||
+      thawlineSource ||
+      readHeader(res.headers, 'access-control-expose-headers'),
   );
 
   const telemetry: FetchTelemetry = {
     url,
     sourceKind,
-    sourceLabel: sourceKind === 'cloudfront' ? 'AWS CloudFront Edge' : 'API Gateway + DynamoDB',
+    sourceLabel:
+      sourceKind === 'cloudfront' ? 'CloudFront Edge' : 'API Gateway + DynamoDB',
     status: res.status,
     latencyMs,
     byteSize,
@@ -70,32 +137,61 @@ async function fetchAndValidate(
     corsExposePresent,
     fetchedAtIso: new Date().toISOString(),
     usedFallbackToApiGw,
+    servedFromOfflineCache: false,
   };
 
   return { payload: parsed.data, telemetry };
 }
 
 /**
- * Loads today's IST pre-baked JSON from CloudFront edge cache; custom dates
- * route straight to API Gateway + DynamoDB cache-aside. If today's CloudFront
- * object is missing (e.g. just after midnight IST before 04:00 AM bake),
- * transparently falls back to API Gateway on-demand computation.
+ * Fetches live corridor data with instant cache-first offline support.
+ * - Prefers CloudFront for today's IST date; falls back seamlessly to API Gateway.
+ * - If offline / unreachable, serves cached localStorage copy marked `servedFromOfflineCache: true`.
  */
 export async function fetchCorridorData(
   corridorId: CorridorId,
   dateIso: string,
+  options?: { preferCache?: boolean },
 ): Promise<CorridorFetchResult> {
+  const cached = readCachedCorridor(corridorId, dateIso);
+  if (options?.preferCache && cached) {
+    return cached;
+  }
+
   const isToday = dateIso === todayIstIso();
   const cfUrl = `${CLOUDFRONT_BASE}/public/${corridorId}/${dateIso}.json`;
   const apiUrl = `${API_GATEWAY_BASE}/corridor/${corridorId}?date=${dateIso}`;
 
-  if (isToday) {
-    try {
-      return await fetchAndValidate(cfUrl, 'cloudfront', false);
-    } catch {
-      return await fetchAndValidate(apiUrl, 'apigw', true);
+  try {
+    let result: CorridorFetchResult;
+    if (isToday) {
+      try {
+        result = await fetchAndValidate(cfUrl, 'cloudfront', false);
+      } catch {
+        result = await fetchAndValidate(apiUrl, 'apigw', true);
+      }
+    } else {
+      result = await fetchAndValidate(apiUrl, 'apigw', false);
     }
+    writeCachedCorridor(corridorId, dateIso, result);
+    return result;
+  } catch (err) {
+    if (cached) {
+      return {
+        payload: cached.payload,
+        telemetry: {
+          ...cached.telemetry,
+          servedFromOfflineCache: true,
+        },
+      };
+    }
+    throw err;
   }
+}
 
-  return await fetchAndValidate(apiUrl, 'apigw', false);
+export function prefetchCorridor(corridorId: CorridorId, dateIso: string): void {
+  if (readCachedCorridor(corridorId, dateIso)) return;
+  void fetchCorridorData(corridorId, dateIso).catch(() => {
+    // Silent background prefetch
+  });
 }

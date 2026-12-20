@@ -2,73 +2,53 @@ export type CorridorId = 'manali-atal-tunnel' | 'kufri-narkanda' | 'tangmarg-gul
 
 export interface CorridorMeta {
   id: CorridorId;
-  shortLabel: string;
-  region: string;
-  highway: string;
-  elevationRangeLabel: string;
+  tabLabel: string;
+  routeLabel: string;
+  highwayLabel: string;
+  regionLabel: string;
   defaultSpeedKmh: number;
-  /** Initial camera pose (valley approach looking toward high ridge) */
-  valleyCamera: {
-    center: [number, number];
-    zoom: number;
-    pitch: number;
-    bearing: number;
-  };
-  highCamera: {
-    center: [number, number];
-    zoom: number;
-    pitch: number;
-    bearing: number;
-  };
-  /** Named geographic milestones by closest corridor km (for hairline pins) */
+  /** Diagonal viewing angle matching the valley axis so routes read clearly */
+  bearing: number;
+  pitch: number;
+  /** Fallback bounds in case data hasn't loaded yet */
+  fallbackBounds: [[number, number], [number, number]];
+  /** Verified named highway towns (elevations ALWAYS derived from real DEM point) */
   landmarks: Array<{ km: number; label: string }>;
 }
 
 export const CORRIDOR_LIST: CorridorMeta[] = [
   {
     id: 'manali-atal-tunnel',
-    shortLabel: 'Manali – Atal Tunnel',
-    region: 'Himachal Pradesh · Pir Panjal',
-    highway: 'NH-3',
-    elevationRangeLabel: '1,894–3,069 m',
+    tabLabel: 'Manali',
+    routeLabel: 'Manali → Atal Tunnel',
+    highwayLabel: 'NH-3',
+    regionLabel: 'Himachal Pradesh',
     defaultSpeedKmh: 35,
-    valleyCamera: {
-      center: [77.157, 32.302],
-      zoom: 11.45,
-      pitch: 52,
-      bearing: -26,
-    },
-    highCamera: {
-      center: [77.168, 32.288],
-      zoom: 11.2,
-      pitch: 46,
-      bearing: -38,
-    },
+    bearing: -32,
+    pitch: 48,
+    fallbackBounds: [
+      [77.133, 32.2432],
+      [77.1887, 32.3642],
+    ],
     landmarks: [
       { km: 0, label: 'Manali' },
       { km: 4.6, label: 'Palchan' },
-      { km: 8.7, label: 'Dhundi Bend' },
+      { km: 8.7, label: 'Dhundi' },
     ],
   },
   {
     id: 'kufri-narkanda',
-    shortLabel: 'Kufri – Narkanda',
-    region: 'Himachal Pradesh · Shimla Ridge',
-    highway: 'NH-5',
-    elevationRangeLabel: '2,200–2,708 m',
+    tabLabel: 'Kufri',
+    routeLabel: 'Kufri → Narkanda',
+    highwayLabel: 'NH-5',
+    regionLabel: 'Himachal Pradesh',
     defaultSpeedKmh: 30,
-    valleyCamera: {
-      center: [77.365, 31.170],
-      zoom: 11.2,
-      pitch: 48,
-      bearing: 16,
-    },
-    highCamera: {
-      center: [77.355, 31.158],
-      zoom: 11.2,
-      pitch: 46,
-      bearing: 12,
-    },
+    bearing: 22,
+    pitch: 48,
+    fallbackBounds: [
+      [77.2678, 31.0979],
+      [77.4601, 31.2578],
+    ],
     landmarks: [
       { km: 0, label: 'Kufri' },
       { km: 8.9, label: 'Theog' },
@@ -77,26 +57,20 @@ export const CORRIDOR_LIST: CorridorMeta[] = [
   },
   {
     id: 'tangmarg-gulmarg',
-    shortLabel: 'Tangmarg – Gulmarg',
-    region: 'Jammu & Kashmir · Baramulla',
-    highway: 'Gulmarg Rd',
-    elevationRangeLabel: '2,150–2,650 m',
+    tabLabel: 'Gulmarg',
+    routeLabel: 'Tangmarg → Gulmarg',
+    highwayLabel: 'Gulmarg Rd',
+    regionLabel: 'Jammu & Kashmir',
     defaultSpeedKmh: 25,
-    valleyCamera: {
-      center: [74.404, 34.052],
-      zoom: 12.5,
-      pitch: 52,
-      bearing: -92,
-    },
-    highCamera: {
-      center: [74.412, 34.049],
-      zoom: 11.5,
-      pitch: 46,
-      bearing: -108,
-    },
+    bearing: -58,
+    pitch: 46,
+    fallbackBounds: [
+      [74.3805, 34.0484],
+      [74.4265, 34.0583],
+    ],
     landmarks: [
       { km: 0, label: 'Tangmarg' },
-      { km: 2.3, label: 'Drung Bend' },
+      { km: 2.3, label: 'Drung' },
     ],
   },
 ];

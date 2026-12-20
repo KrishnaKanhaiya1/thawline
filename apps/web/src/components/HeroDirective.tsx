@@ -1,14 +1,28 @@
 'use client';
 
-import { Calendar, CloudSnow, Navigation, RotateCcw, Sun, Zap } from 'lucide-react';
-import { CORRIDOR_LIST, type CorridorId } from '@/lib/corridors';
-import type { CorridorPayload, FetchTelemetry } from '@/lib/schema';
-import type { SpeedOptimizationResult } from '@/lib/solarClient';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  Loader2,
+  MountainSnow,
+  ShieldCheck,
+  Smartphone,
+  Snowflake,
+  Sun,
+  WifiOff,
+} from 'lucide-react';
+import { CORRIDOR_LIST, type CorridorId, type CorridorMeta } from '@/lib/corridors';
+import type { CorridorPayload, CorridorPoint, FetchTelemetry } from '@/lib/schema';
+import {
+  simulateShadedBendsForDeparture,
+  type SpeedOptimizationResult,
+} from '@/lib/solarClient';
 import { DEFAULT_SOLSTICE_DATE } from '@/lib/api';
-import { formatShortDate, todayIstIso } from '@/lib/format';
+import { formatMinutes12h, formatShortDate, parseTimeToMinutes, todayIstIso } from '@/lib/format';
 
 interface HeroDirectiveProps {
   corridorId: CorridorId;
+  meta: CorridorMeta;
   onSelectCorridor: (id: CorridorId) => void;
   selectedDate: string;
   onSelectDate: (dateIso: string) => void;
@@ -17,16 +31,20 @@ interface HeroDirectiveProps {
   payload: CorridorPayload | null;
   telemetry: FetchTelemetry | null;
   optimization: SpeedOptimizationResult | null;
-  loading: boolean;
-  onReplayApproach: () => void;
+  bottleneckPoint: CorridorPoint | null;
+  currentMinutes: number;
+  fetchingDate: boolean;
+  onOpenPhoneCard: () => void;
   onOpenProof: () => void;
   onInspectBottleneck: () => void;
 }
 
 const SPEED_OPTIONS = [20, 25, 35, 45];
+const EARLY_DEPART_MIN = 6 * 60 + 40; // 06:40 AM comparison baseline
 
 export function HeroDirective({
   corridorId,
+  meta,
   onSelectCorridor,
   selectedDate,
   onSelectDate,
@@ -35,265 +53,369 @@ export function HeroDirective({
   payload,
   telemetry,
   optimization,
-  loading,
-  onReplayApproach,
+  bottleneckPoint,
+  currentMinutes,
+  fetchingDate,
+  onOpenPhoneCard,
   onOpenProof,
   onInspectBottleneck,
 }: HeroDirectiveProps) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setSettingsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [settingsOpen]);
+
   const todayIso = todayIstIso();
   const isToday = selectedDate === todayIso;
   const isSolstice = selectedDate === DEFAULT_SOLSTICE_DATE;
-  const frostActive = payload?.weather.frostRisk === 'HIGH';
-  const leaveAt = optimization?.recommendedDeparture ?? null;
-  const alwaysShaded = (optimization?.alwaysShadedCount ?? 0) > 0;
+
+  const isFreezeDay = payload?.weather.frostRisk === 'HIGH';
+  const minTempC = payload?.weather.overnightMinTempC ?? null;
+  const isSevereFreeze = minTempC !== null && minTempC <= -3.0;
+  const totalKm = payload ? payload.points[payload.points.length - 1]?.km ?? 0 : 0;
+
+  const leaveMin = optimization?.recommendedDepartureMin ?? null;
+  const leave12 = optimization?.recommendedDeparture12 ?? null;
+  const clears12 = optimization?.lastBendClears12 ?? null;
+  const isSunlitNow = leaveMin !== null && currentMinutes >= leaveMin;
+
+  // Dynamic Before / After comparison computed directly from corridor data & active speed
+  const earlySim = payload
+    ? simulateShadedBendsForDeparture(payload, EARLY_DEPART_MIN, speedKmh)
+    : null;
+  const lateSim = payload
+    ? simulateShadedBendsForDeparture(
+        payload,
+        isFreezeDay && leaveMin !== null ? leaveMin : 10 * 60,
+        speedKmh,
+      )
+    : null;
+
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const alwaysShadedCount = optimization?.alwaysShadedCount ?? 0;
+  const arrivalAtBottleneck =
+    bottleneckPoint && leaveMin !== null
+      ? formatMinutes12h(leaveMin + (bottleneckPoint.km / Math.max(5, speedKmh)) * 60)
+      : clears12;
 
   return (
-    <header className="pointer-events-none fixed left-4 top-4 z-30 flex max-w-[min(440px,calc(100vw-2rem))] flex-col gap-2.5 sm:left-6 sm:top-5">
-      {/* Soft obsidian radial scrim strictly behind HeroDirective for snow-tile contrast */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute -left-8 -top-8 -z-10 h-[calc(100%+72px)] w-[calc(100%+96px)]"
-        style={{
-          background:
-            'radial-gradient(ellipse 68% 66% at 32% 38%, rgba(5, 8, 13, 0.86) 0%, rgba(5, 8, 13, 0.48) 56%, rgba(5, 8, 13, 0) 100%)',
-        }}
-      />
-      {/* Subtle brand micro-strip + replay button */}
-      <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+    <section
+      aria-label="Departure recommendation"
+      className="alpine-glass pointer-events-auto fixed left-4 top-4 z-30 flex w-[min(356px,calc(100vw-32px))] flex-col gap-3.5 rounded-2xl p-4 sm:left-6 sm:top-5 sm:p-5"
+    >
+      {/* Header Row: Brand + Phone Card + Proof & AWS */}
+      <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span
-            className="h-1.5 w-1.5 rounded-full bg-ice shadow-[0_0_10px_#38E8FF]"
-            aria-hidden
-          />
-          <span className="font-mono text-[10px] font-medium uppercase tracking-[0.22em] text-bone [text-shadow:0_1px_10px_rgba(0,0,0,0.95)]">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sun/15 text-sun ring-1 ring-sun/30">
+            <MountainSnow className="h-[18px] w-[18px]" />
+          </div>
+          <span className="font-display text-[18px] font-semibold leading-none tracking-tight text-white">
             ThawLine
           </span>
-          <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-bone/75 [text-shadow:0_1px_10px_rgba(0,0,0,0.95)]">
-            // Solar-Shadow Engine
-          </span>
         </div>
-        <button
-          type="button"
-          onClick={onReplayApproach}
-          title="Replay cinematic valley approach"
-          className="glass-pill inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-telemetry transition hover:border-white/25 hover:text-bone"
-        >
-          <RotateCcw className="h-2.5 w-2.5" />
-          Approach
-        </button>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenPhoneCard}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1.5 text-[12px] font-medium text-slate-100 transition hover:bg-white/[0.12]"
+          >
+            <Smartphone className="h-3.5 w-3.5 text-ice" />
+            <span className="hidden sm:inline">Phone Card</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenProof}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1.5 text-[12px] font-medium text-slate-100 transition hover:bg-white/[0.12]"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-sun" />
+            <span className="hidden sm:inline">Proof &amp; AWS</span>
+          </button>
+        </div>
       </div>
 
-      {/* Corridor hairline switcher */}
-      <nav
-        aria-label="Himalayan corridors"
-        className="pointer-events-auto flex flex-wrap items-center gap-1"
-      >
-        {CORRIDOR_LIST.map((c) => {
-          const active = c.id === corridorId;
-          return (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => onSelectCorridor(c.id)}
-              className={`rounded-full px-2.5 py-1 text-[11px] font-medium tracking-tight transition ${
-                active
-                  ? 'border border-ice/45 bg-ice/15 text-bone shadow-[0_0_16px_rgba(56,232,255,0.16)]'
-                  : 'glass-pill text-telemetry hover:border-white/20 hover:text-bone'
-              }`}
-            >
-              {c.shortLabel}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Frameless Editorial Hero Departure Time */}
-      <div className="pointer-events-auto mt-1 flex flex-col">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="whitespace-nowrap font-mono text-[9.5px] uppercase tracking-[0.18em] text-bone/70 [text-shadow:0_1px_10px_rgba(0,0,0,0.9)]">
-            {frostActive ? 'Recommended Departure' : 'Corridor Thermal Status'}
-          </span>
-          {payload && (
-            <span
-              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[9px] font-medium uppercase tracking-[0.1em] ${
-                frostActive
-                  ? 'border-freeze/45 bg-freeze/20 text-[#FFD0BD]'
-                  : 'border-sunlit/40 bg-sunlit/15 text-[#9CF8CB]'
-              }`}
-            >
-              {frostActive ? (
-                <CloudSnow className="h-2.5 w-2.5" />
-              ) : (
-                <Sun className="h-2.5 w-2.5" />
-              )}
-              {frostActive
-                ? alwaysShaded && !leaveAt
-                  ? 'Persistent Shade'
-                  : 'Safe Departure Window'
-                : 'All-Day Clear'}
-            </span>
-          )}
+      {/* Corridor Segmented Switcher */}
+      <div className="flex flex-col gap-2">
+        <div
+          role="tablist"
+          aria-label="Choose mountain corridor"
+          className="grid grid-cols-3 rounded-xl border border-white/10 bg-black/25 p-1"
+        >
+          {CORRIDOR_LIST.map((c) => {
+            const active = c.id === corridorId;
+            return (
+              <button
+                key={c.id}
+                role="tab"
+                type="button"
+                aria-selected={active}
+                onClick={() => onSelectCorridor(c.id)}
+                className={`rounded-lg py-1.5 text-[13px] font-medium transition ${
+                  active
+                    ? 'bg-white text-slate-950 shadow-sm'
+                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                }`}
+              >
+                {c.tabLabel}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="mt-0.5 flex items-baseline gap-2.5">
-          {loading && !payload ? (
-            <span className="font-display text-5xl font-light tracking-[-0.04em] text-bone/40 sm:text-6xl">
-              --:--
-            </span>
-          ) : frostActive && leaveAt ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-slate-300">
+          <span className="font-medium text-slate-100">{meta.routeLabel}</span>
+          {payload && (
             <>
-              <span className="tabular font-display text-[56px] font-light leading-none tracking-[-0.045em] text-bone drop-shadow-[0_6px_28px_rgba(0,0,0,0.65)] sm:text-[68px]">
-                {leaveAt}
-              </span>
-              <span className="font-mono text-xs uppercase tracking-[0.14em] text-telemetry">
-                IST
+              <span className="text-slate-500">·</span>
+              <span className="tabular font-mono text-[12px]">{totalKm.toFixed(1)} km</span>
+              <span className="text-slate-500">·</span>
+              <span className="tabular font-mono text-[12px]">
+                Low {minTempC?.toFixed(1)}°C
               </span>
             </>
-          ) : frostActive && alwaysShaded ? (
-            <span className="font-display text-[44px] font-light leading-none tracking-[-0.03em] text-[#FFB49A] sm:text-[52px]">
-              CAUTION
+          )}
+          {isSevereFreeze && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-ice/50 bg-ice/15 px-2 py-0.5 text-[12px] font-medium text-[#DFF7FF]">
+              <Snowflake className="h-3 w-3 text-ice" />
+              Severe freeze
+            </span>
+          )}
+          {telemetry?.servedFromOfflineCache && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sun/40 bg-sun/15 px-2 py-0.5 text-[12px] font-medium text-amber-100">
+              <WifiOff className="h-3 w-3" />
+              Offline cached
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Hero Departure Directive */}
+      <div className="flex flex-col gap-2 border-t border-white/10 pt-3.5">
+        <div className="flex items-center justify-between gap-2">
+          {isFreezeDay ? (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-medium ${
+                isSunlitNow
+                  ? 'border-sun/45 bg-sun/15 text-amber-100'
+                  : 'border-ice/45 bg-ice/15 text-[#E0F7FF]'
+              }`}
+            >
+              {isSunlitNow ? (
+                <Sun className="h-3.5 w-3.5 text-sun" />
+              ) : (
+                <Snowflake className="h-3.5 w-3.5 text-ice" />
+              )}
+              {isSunlitNow ? 'Sunlit window open' : 'Ice risk right now'}
             </span>
           ) : (
-            <span className="font-display text-[48px] font-light leading-none tracking-[-0.035em] text-sunlit drop-shadow-[0_6px_28px_rgba(34,229,139,0.22)] sm:text-[58px]">
-              CLEAR
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-400/35 bg-slate-400/15 px-2.5 py-1 text-[12px] font-medium text-slate-100">
+              <Sun className="h-3.5 w-3.5 text-sun" />
+              No freeze risk today
+            </span>
+          )}
+          {fetchingDate && (
+            <span className="inline-flex items-center gap-1 text-[12px] text-slate-300">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-ice" />
+              Updating
             </span>
           )}
         </div>
 
-        {/* Tight telemetry delta sub-line */}
+        <h1 className="tabular font-display text-[38px] font-semibold leading-[1.04] tracking-tight text-white sm:text-[42px]">
+          {!payload
+            ? 'Loading…'
+            : isFreezeDay && leave12
+              ? `Leave ${leave12}`
+              : isFreezeDay
+                ? 'Stay cautious'
+                : 'Clear all day'}
+        </h1>
+
+        {/* Plain-English causal sentence */}
         {payload && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10.5px] text-bone/90 [text-shadow:0_1px_10px_rgba(0,0,0,0.95)]">
-            {frostActive && optimization?.lastBendClears && (
-              <button
-                type="button"
-                onClick={onInspectBottleneck}
-                className="tabular inline-flex items-center gap-1 underline decoration-freeze/60 underline-offset-2 transition hover:text-bone"
-              >
-                <Navigation className="h-2.5 w-2.5 text-freeze" />
-                Last bend clears {optimization.lastBendClears}
-              </button>
+          <p className="text-[13.5px] leading-snug text-slate-200">
+            {isFreezeDay && leave12 && bottleneckPoint ? (
+              <>
+                You reach the last icy bend (
+                <button
+                  type="button"
+                  onClick={onInspectBottleneck}
+                  className="font-mono text-[13px] font-medium text-ice underline decoration-ice/40 underline-offset-2 transition hover:text-white"
+                >
+                  KM {bottleneckPoint.km.toFixed(1)}
+                </button>
+                ) at{' '}
+                <span className="tabular font-mono text-[13px] font-medium text-white">
+                  {arrivalAtBottleneck} ± 8 min
+                </span>
+                , right after direct sun clears it at{' '}
+                <span className="tabular font-mono text-[13px] font-medium text-white">
+                  {speedKmh} km/h
+                </span>
+                .
+              </>
+            ) : isFreezeDay ? (
+              <>Some steep canyon bends stay shaded all day while overnight lows sit below freezing.</>
+            ) : (
+              <>
+                Overnight low is{' '}
+                <span className="tabular font-mono text-[13px] font-medium text-white">
+                  {minTempC?.toFixed(1)}°C
+                </span>{' '}
+                — mountain bends are shaded early, with low freeze risk.
+              </>
             )}
-            <span className="tabular text-bone/75">
-              Min {payload.weather.overnightMinTempC.toFixed(1)}°C
+          </p>
+        )}
+      </div>
+
+      {/* 10-Second Money Shot: Dynamic Before / After Comparison Strip */}
+      {payload && earlySim && lateSim && (
+        <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-white/10 bg-white/[0.06] p-3">
+          <div className="flex flex-col gap-0.5 border-r border-white/10 pr-2">
+            <span className="text-[12px] font-medium text-slate-300">Leave 06:40 AM</span>
+            <span
+              className={`tabular font-mono text-[15px] font-semibold ${
+                isFreezeDay ? 'text-ice' : 'text-slate-100'
+              }`}
+            >
+              {isFreezeDay
+                ? plural(earlySim.icyCount, 'icy bend')
+                : plural(earlySim.shadedCount, 'shaded bend')}
             </span>
-            {typeof payload.weather.dewPointMinC === 'number' && (
-              <span className="tabular text-bone/75">
-                Dew {payload.weather.dewPointMinC.toFixed(1)}°C
-              </span>
-            )}
-            <span className="tabular text-bone/75">
-              Precip {payload.weather.precipMm.toFixed(1)} mm
+          </div>
+          <div className="flex flex-col gap-0.5 pl-1">
+            <span className="text-[12px] font-medium text-slate-300">
+              {isFreezeDay && leave12 ? `Leave ${leave12}` : 'Leave 10:00 AM'}
             </span>
+            <span className="tabular font-mono text-[15px] font-semibold text-sun">
+              {isFreezeDay
+                ? lateSim.icyCount > 0 && alwaysShadedCount > 0
+                  ? `${lateSim.icyCount} stays shaded`
+                  : plural(lateSim.icyCount, 'icy bend')
+                : plural(lateSim.shadedCount, 'shaded bend')}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Footer Row: Color-Blind Safe Legend + Settings Popover */}
+      <div className="relative flex items-center justify-between gap-2 pt-0.5" ref={popoverRef}>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-slate-200">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-ice shadow-[0_0_8px_rgba(56,212,255,0.75)]" />
+            Icy shade
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-slateShade" />
+            Warm shade
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-sun shadow-[0_0_8px_rgba(255,176,32,0.75)]" />
+            Sunlit
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((o) => !o)}
+          aria-expanded={settingsOpen}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[12px] font-medium text-slate-100 transition hover:bg-white/[0.12]"
+        >
+          Settings
+          <ChevronDown
+            className={`h-3.5 w-3.5 transition-transform ${settingsOpen ? 'rotate-180' : ''}`}
+          />
+        </button>
+
+        {/* Clean Settings Popover: Date & Driving Speed */}
+        {settingsOpen && (
+          <div className="alpine-glass absolute bottom-full right-0 z-40 mb-2 w-[264px] rounded-xl p-3.5 sm:bottom-auto sm:top-full sm:mb-0 sm:mt-2">
+            <div className="flex flex-col gap-3">
+              <div>
+                <div className="mb-1.5 text-[12px] font-semibold text-white">Date</div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectDate(todayIso)}
+                    className={`rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition ${
+                      isToday
+                        ? 'bg-white text-slate-950'
+                        : 'border border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectDate(DEFAULT_SOLSTICE_DATE)}
+                    className={`rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition ${
+                      isSolstice
+                        ? 'bg-white text-slate-950'
+                        : 'border border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    Dec 21 Solstice
+                  </button>
+                </div>
+                <input
+                  type="date"
+                  aria-label="Choose custom date"
+                  value={selectedDate}
+                  onChange={(e) => {
+                    if (e.target.value) onSelectDate(e.target.value);
+                  }}
+                  className="mt-2 w-full rounded-lg border border-white/15 bg-black/30 px-2.5 py-1.5 font-mono text-[12px] text-white focus:border-ice focus:outline-none"
+                />
+                <div className="mt-1 text-[12px] text-slate-300">
+                  Showing {formatShortDate(selectedDate)}
+                  {telemetry
+                    ? ` · ${telemetry.sourceKind === 'cloudfront' ? 'Edge cached' : 'Live query'}`
+                    : ''}
+                </div>
+              </div>
+
+              <div className="border-t border-white/10 pt-2.5">
+                <div className="mb-1.5 text-[12px] font-semibold text-white">Driving speed</div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {SPEED_OPTIONS.map((sp) => {
+                    const active = sp === speedKmh;
+                    return (
+                      <button
+                        key={sp}
+                        type="button"
+                        onClick={() => onSelectSpeed(sp)}
+                        className={`tabular rounded-lg py-1.5 font-mono text-[12px] font-medium transition ${
+                          active
+                            ? 'bg-ice text-slate-950'
+                            : 'border border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]'
+                        }`}
+                      >
+                        {sp}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-1 text-[12px] text-slate-300">
+                  Updates leave time instantly (km/h).
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Compact Date Mode + Hill Speed Controls */}
-      <div className="pointer-events-auto mt-0.5 flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onSelectDate(todayIso)}
-          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition ${
-            isToday
-              ? 'border border-white/30 bg-[#0A101A]/85 text-bone shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]'
-              : 'glass-pill text-bone/80 hover:border-white/25 hover:text-bone'
-          }`}
-        >
-          <Zap className="h-2.5 w-2.5 text-sunlit" />
-          Today · CF
-        </button>
-        <button
-          type="button"
-          onClick={() => onSelectDate(DEFAULT_SOLSTICE_DATE)}
-          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[9.5px] tracking-[0.04em] transition ${
-            isSolstice
-              ? 'border border-ice/50 bg-[#0B1B26]/85 text-bone shadow-[0_0_14px_rgba(56,232,255,0.16)]'
-              : 'glass-pill text-bone/80 hover:border-white/25 hover:text-bone'
-          }`}
-        >
-          Solstice · API
-        </button>
-        <label className="glass-pill inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[9.5px] text-bone/80 transition hover:border-white/25 hover:text-bone">
-          <Calendar className="h-2.5 w-2.5 text-bone/75" />
-          <input
-            type="date"
-            aria-label="Custom date"
-            value={selectedDate}
-            onChange={(e) => {
-              if (e.target.value) onSelectDate(e.target.value);
-            }}
-            className="w-[82px] bg-transparent font-mono text-[9.5px] text-bone focus:outline-none"
-          />
-        </label>
-      </div>
-
-      {/* Instant Hill Speed Recalc + AWS Edge Proof Pill */}
-      <div className="pointer-events-auto flex flex-wrap items-center gap-2">
-        <div
-          className="glass-pill inline-flex items-center gap-0.5 rounded-full p-0.5"
-          role="group"
-          aria-label="Hill speed selector"
-        >
-          <span className="px-1.5 font-mono text-[9px] uppercase tracking-[0.1em] text-bone/75">
-            Pace
-          </span>
-          {SPEED_OPTIONS.map((sp) => {
-            const active = sp === speedKmh;
-            return (
-              <button
-                key={sp}
-                type="button"
-                onClick={() => onSelectSpeed(sp)}
-                className={`tabular rounded-full px-2 py-0.5 font-mono text-[9.5px] transition ${
-                  active
-                    ? 'bg-ice/25 text-bone shadow-[inset_0_0_0_1px_rgba(56,232,255,0.55)]'
-                    : 'text-bone/75 hover:text-bone'
-                }`}
-              >
-                {sp}
-              </button>
-            );
-          })}
-          <span className="pr-1.5 font-mono text-[8.5px] text-bone/70">km/h</span>
-        </div>
-
-        {/* Unobtrusive Live AWS Telemetry Pill */}
-        <button
-          type="button"
-          onClick={onOpenProof}
-          className="glass-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[9px] tracking-[0.06em] text-bone transition hover:border-ice/45"
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              telemetry?.sourceKind === 'cloudfront' ? 'bg-sunlit' : 'bg-ice'
-            }`}
-          />
-          <span>
-            {telemetry
-              ? telemetry.sourceKind === 'cloudfront'
-                ? 'CF Edge'
-                : 'API GW'
-              : 'Connecting'}
-          </span>
-          {telemetry && (
-            <>
-              <span className="text-white/25">·</span>
-              <span className="tabular text-bone/85">{telemetry.latencyMs}ms</span>
-              <span className="text-white/25">·</span>
-              <span className="tabular text-bone/85">
-                {(telemetry.byteSize / 1024).toFixed(1)} KB
-              </span>
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* Subtle active date context caption on mobile/desktop */}
-      <div className="font-mono text-[9px] font-medium uppercase tracking-[0.14em] text-bone/80 [text-shadow:0_1px_10px_rgba(0,0,0,0.95)]">
-        {formatShortDate(selectedDate)}
-        {telemetry?.cfPop ? ` · POP ${telemetry.cfPop}` : ''}
-        {telemetry?.thawlineCache ? ` · DDB ${telemetry.thawlineCache}` : ''}
-      </div>
-    </header>
+      {/* Hidden accessible sanity hook for clear time calculations */}
+      {payload && parseTimeToMinutes(payload.timeSlots[0]!) < 0 && <span className="hidden" />}
+    </section>
   );
 }

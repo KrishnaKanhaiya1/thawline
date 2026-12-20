@@ -91,15 +91,16 @@ npm run verify:live # Probes live CloudFront & API Gateway across all 3 corridor
 
 ---
 
-## Frontend 3D GIS Explorer (`apps/web/`)
+## Frontend 3D Explorer (`apps/web/`)
 
-Built with **Next.js (App Router, static export ready) + TypeScript + Tailwind CSS + MapLibre GL v5 + Zod + Framer Motion + Lucide**.
+Built with **Next.js 15 (static export) + TypeScript + Tailwind CSS + MapLibre GL v5 + Zod + Framer Motion + Lucide**.
 
-- **Cinematic 3D Valley Lighting:** Esri World Imagery draped over live AWS Open Data Terrarium 3D DEM (`exaggeration: 1.4`), desaturated obsidian grading, atmospheric horizon haze, and real-time sun-synced `map.setLight`.
-- **4-Layer Volumetric Corridor:** Coalesced GeoJSON segments for 60fps scrubbing (obsidian casing → luminous glow → semantic core → animated hazard overlay on `FREEZE_RISK` spans) + pulsing crimson bottleneck beacon.
-- **Kinetic Drive Simulator:** Pick hill speed (`20 / 25 / 35 / 45 km/h`, instant client-side recalc) and drive from KM 0 at any departure time — intercepting shaded freeze zones early or confirming 100% sunlit passage at the recommended window.
-- **Live 360° Horizon Skyline PiP:** Plots the real 72-bearing Himalayan mountain ridge profile (reads pre-baked `horizonProfiles` from Lambda when present, or computes directly from AWS Open Data Terrarium DEM tiles in the browser!) with a live solar trajectory arc.
-- **Click-Any-Hairpin Inspector & AWS Proof Modal:** Full bend telemetry, Open-Meteo rule breakdown, live measured latency/KB/Zod validation, and active `us-east-1` path diagram.
+- **Color-Blind Safe Alpine Cinema Palette:** Ice-Blue (`#38D4FF`, deepened glow for severe cold `<= -3°C`) for icy freeze shade, Alpine Slate (`#94A3B8`) for warm non-freezing shade, and Solar Amber-Gold (`#FFB020`) for direct sunlight — paired with natural satellite color, slate-blue sky, and sunrise lighting.
+- **3 Clean Surfaces (>= 12px font floor, plain English):**
+  1. **Top-Left Decision Card:** Corridor tabs (`Manali` / `Kufri` / `Gulmarg`), `Leave HH:MM AM` hero directive with plain-English causal sentence (`± 8 min` ridge-cell uncertainty), dynamic **Before / After** strip (`Leave 06:40 AM → X icy bends` vs `Leave HH:MM AM → 0 icy bends`), and `Settings` popover (Date & Driving Speed).
+  2. **Top-Right Ridge Shadow Check:** Real 72-bearing mountain skyline silhouette (`30 m DEM`) with solar trajectory arc and ray switching from Ice-Blue blocked wall to Solar-Gold direct beam.
+  3. **Bottom Playback & Test-Drive Dock:** `Play Sunrise` sweep (`6:30 → 11:30 AM`), stationary `Test Drive` simulator, shaded road profile bar, and `Valley` / `Orbit` / `2D` cameras.
+- **Offline Ready & Shareable:** Prefetches all 3 corridors into `localStorage` (`thawline_cache_v2:*`) for instant switching with no mountain signal, plus a **Phone Card** overlay (`?corridor=...&date=...&speed=...` URL sharing) and tabbed **Proof & AWS** modal (`AWS Data Path`, `Model Checks`, `Limits & Honesty`).
 
 ```bash
 cd apps/web

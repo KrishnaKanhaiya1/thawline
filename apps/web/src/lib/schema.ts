@@ -10,7 +10,6 @@ export const CorridorPointSchema = z.object({
   lastSun: z.string().nullable(),
   freezeRisk: z.boolean(),
   sunlitMask: z.string().regex(/^[01]+$/),
-  // Additive v2 fields (optional for backward compatibility with live v1 cached JSONs)
   neverClears: z.boolean().optional(),
   morningShadeHours: z.number().finite().optional(),
   maxRidgeDeg: z.number().finite().optional(),
@@ -60,6 +59,7 @@ export interface FetchTelemetry {
   corsExposePresent: boolean;
   fetchedAtIso: string;
   usedFallbackToApiGw: boolean;
+  servedFromOfflineCache: boolean;
 }
 
 export interface CorridorFetchResult {

@@ -1,6 +1,6 @@
 import type { CorridorPoint } from './schema';
 
-export type RoadSegmentState = 'FREEZE_RISK' | 'SHADED_COOL' | 'SUNLIT';
+export type RoadSegmentState = 'ICY_SHADE' | 'WARM_SHADE' | 'SUNLIT';
 
 export interface RouteFeatureCollection {
   type: 'FeatureCollection';
@@ -12,16 +12,10 @@ export interface RouteFeatureCollection {
 }
 
 export function classifyPointState(point: CorridorPoint, slotIndex: number): RoadSegmentState {
-  const isSunlit = point.sunlitMask[slotIndex] === '1';
-  if (isSunlit) return 'SUNLIT';
-  return point.freezeRisk ? 'FREEZE_RISK' : 'SHADED_COOL';
+  if (point.sunlitMask[slotIndex] === '1') return 'SUNLIT';
+  return point.freezeRisk ? 'ICY_SHADE' : 'WARM_SHADE';
 }
 
-/**
- * Coalesces contiguous highway points with identical shadow/freeze state into
- * minimal GeoJSON LineStrings so 60fps time-scrubbing stays ultra-light.
- * Endpoints overlap by 1 vertex so zero visual gaps appear between colored spans.
- */
 export function buildCoalescedRouteGeoJson(
   points: CorridorPoint[],
   slotIndex: number,
@@ -40,9 +34,7 @@ export function buildCoalescedRouteGeoJson(
       if (prev.km < maxProgressKm) {
         const span = pt.km - prev.km;
         const frac = span > 0 ? (maxProgressKm - prev.km) / span : 0;
-        const interpLon = prev.lon + (pt.lon - prev.lon) * frac;
-        const interpLat = prev.lat + (pt.lat - prev.lat) * frac;
-        coords.push([interpLon, interpLat]);
+        coords.push([prev.lon + (pt.lon - prev.lon) * frac, prev.lat + (pt.lat - prev.lat) * frac]);
       }
       break;
     }
@@ -54,7 +46,6 @@ export function buildCoalescedRouteGeoJson(
     } else if (state === currentState) {
       coords.push([pt.lon, pt.lat]);
     } else {
-      // Connect seamlessly across boundary
       coords.push([pt.lon, pt.lat]);
       features.push({
         type: 'Feature',
@@ -77,14 +68,14 @@ export function buildCoalescedRouteGeoJson(
   return { type: 'FeatureCollection', features };
 }
 
-export function buildFreezeOnlyGeoJson(
+export function buildIcyOnlyGeoJson(
   points: CorridorPoint[],
   slotIndex: number,
 ): RouteFeatureCollection {
   const all = buildCoalescedRouteGeoJson(points, slotIndex);
   return {
     type: 'FeatureCollection',
-    features: all.features.filter((f) => f.properties.state === 'FREEZE_RISK'),
+    features: all.features.filter((f) => f.properties.state === 'ICY_SHADE'),
   };
 }
 
@@ -151,17 +142,14 @@ export function interpolateCorridorAtKm(
     if (targetKm >= a.km && targetKm <= b.km) {
       const span = b.km - a.km;
       const t = span > 0 ? (targetKm - a.km) / span : 0;
-      const lat = a.lat + (b.lat - a.lat) * t;
-      const lon = a.lon + (b.lon - a.lon) * t;
-      const elevationM = a.elevationM + (b.elevationM - a.elevationM) * t;
       const dLon = (b.lon - a.lon) * Math.cos(((a.lat + b.lat) / 2) * (Math.PI / 180));
       const dLat = b.lat - a.lat;
       const bearingDeg = ((Math.atan2(dLon, dLat) * 180) / Math.PI + 360) % 360;
       return {
-        lat,
-        lon,
+        lat: a.lat + (b.lat - a.lat) * t,
+        lon: a.lon + (b.lon - a.lon) * t,
         km: targetKm,
-        elevationM,
+        elevationM: a.elevationM + (b.elevationM - a.elevationM) * t,
         bearingDeg,
         pointIndex: t < 0.5 ? a.index : b.index,
       };
@@ -176,4 +164,25 @@ export function interpolateCorridorAtKm(
     bearingDeg: 0,
     pointIndex: last.index,
   };
+}
+
+export function getCorridorBounds(
+  points: CorridorPoint[],
+  fallback: [[number, number], [number, number]],
+): [[number, number], [number, number]] {
+  if (points.length < 2) return fallback;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const p of points) {
+    if (p.lon < minLon) minLon = p.lon;
+    if (p.lon > maxLon) maxLon = p.lon;
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+  }
+  return [
+    [minLon, minLat],
+    [maxLon, maxLat],
+  ];
 }
