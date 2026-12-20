@@ -14,7 +14,7 @@
     "@aws-sdk/client-s3": "^3.1194.0",
     "@aws-sdk/lib-dynamodb": "^3.1194.0",
     "pngjs": "^7.0.0",
-    "suncalc": "^2.1.4"
+    "suncalc": "1.9.0"
   },
   "devDependencies": {
     "@types/aws-lambda": "^8.10.165",

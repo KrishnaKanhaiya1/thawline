@@ -114,7 +114,7 @@ export function buildPublicPayload(
       frostRisk: rec.weather.freezeRiskActive ? 'HIGH' : 'LOW',
     },
     recommendation: {
-      leaveAt: rec.recommendedDeparture ?? '07:00',
+      leaveAt: rec.recommendedDeparture,
       speedKmh: rec.speedKmh,
       controllingPointIndex: rec.controllingPointIndex,
     },
