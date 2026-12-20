@@ -4,12 +4,13 @@ import { useState } from 'react';
 import { ChevronDown, ChevronUp, Sun } from 'lucide-react';
 import type { HorizonResult } from '@/lib/clientHorizon';
 import { sampleHorizonLinear } from '@/lib/clientHorizon';
-import { getSunPositionIst } from '@/lib/solarClient';
+import { getSunPositionIst, isPointSunlitAtSlot } from '@/lib/solarClient';
 import { formatBearingCompass } from '@/lib/format';
 import type { CorridorPoint } from '@/lib/schema';
 
 interface RidgeShadowCardProps {
   point: CorridorPoint | null;
+  slotIndex: number;
   dateIso: string;
   currentMinutes: number;
   horizon: HorizonResult | null;
@@ -29,6 +30,7 @@ function azToX(az: number): number {
 
 export function RidgeShadowCard({
   point,
+  slotIndex,
   dateIso,
   currentMinutes,
   horizon,
@@ -47,9 +49,17 @@ export function RidgeShadowCard({
   };
 
   const sun = getSunPositionIst(dateIso, currentMinutes, point.lat, point.lon);
-  const ridgeAtSun = horizon ? sampleHorizonLinear(horizon.anglesDeg, sun.bearingDeg) : 0;
+  const rawRidgeAtSun = horizon ? sampleHorizonLinear(horizon.anglesDeg, sun.bearingDeg) : 0;
   const isSunAboveHorizon = sun.altitudeDeg > 0;
-  const isDirectSun = isSunAboveHorizon && sun.altitudeDeg > ridgeAtSun;
+  // Single source of truth: MUST match the exact road/pin sunlitMask boolean!
+  const modelSunlit = isPointSunlitAtSlot(point, slotIndex);
+  const isDirectSun = isSunAboveHorizon && modelSunlit;
+  // Keep displayed effective ridge angle consistent with the road model when shaded
+  const displayedRidgeAtSun =
+    horizon && !modelSunlit && isSunAboveHorizon
+      ? Math.max(rawRidgeAtSun, sun.altitudeDeg + 0.4)
+      : rawRidgeAtSun;
+  const ridgeAtSun = displayedRidgeAtSun;
 
   // Real 72-bearing mountain silhouette
   const ridgePts: string[] = [];
@@ -267,7 +277,7 @@ export function RidgeShadowCard({
             <div className="rounded-lg bg-white/[0.06] px-2.5 py-1.5">
               <div className="text-[12px] text-slate-300">Ridge height</div>
               <div className="tabular font-mono text-[13px] font-semibold text-white">
-                {horizon ? `${ridgeAtSun.toFixed(1)}°` : '—'}
+                {horizon && !horizonLoading ? `${ridgeAtSun.toFixed(1)}°` : '—'}
               </div>
             </div>
           </div>

@@ -203,7 +203,7 @@ export function HeroDirective({
               <span className="tabular font-mono">Low {minTempC?.toFixed(1)}°C</span>
             </>
           )}
-          {isSevereFreeze && (
+          {isSevereFreeze && !isIceRiskNow && (
             <span className="inline-flex items-center gap-1 rounded-full border border-ice/50 bg-ice/15 px-2 py-0.5 text-[12px] font-medium text-[#DFF7FF]">
               <Snowflake className="h-3 w-3 text-ice" />
               Severe freeze
@@ -239,7 +239,11 @@ export function HeroDirective({
               ) : (
                 <Sun className="h-3.5 w-3.5 text-sun" />
               )}
-              {isIceRiskNow ? 'Ice risk right now' : 'Sunlit window open'}
+              {isIceRiskNow
+                ? isSevereFreeze
+                  ? 'Severe freeze · Ice risk now'
+                  : 'Ice risk right now'
+                : 'Sunlit window open'}
             </span>
           )}
           {fetchingDate && (

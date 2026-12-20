@@ -54,9 +54,13 @@ body {
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
-/* Strictly keep all MapLibre HTML markers below z-30 HUD */
+/* Strictly keep static MapLibre HTML markers below z-30 HUD; active vehicle puck sits above pins */
 .maplibregl-marker {
   z-index: 10 !important;
+}
+
+.maplibregl-marker:has(.tl-vehicle) {
+  z-index: 20 !important;
 }
 
 /* Pulsing Bottleneck Marker (Ice-Blue when shaded, Severe Ice halo <= -3C, Solar-Gold when sunlit) */
@@ -337,20 +341,20 @@ body {
 .tl-vehicle-badge {
   position: absolute;
   left: 50%;
-  bottom: calc(100% + 6px);
-  transform: translateX(-50%);
-  padding: 3px 9px;
+  bottom: calc(100% + 10px);
+  transform: translateX(-62%);
+  padding: 3px 10px;
   border-radius: 9999px;
-  background: rgba(11, 18, 30, 0.9);
+  background: rgba(7, 11, 20, 0.95);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.24);
   font-family: var(--font-jetbrains-mono), monospace;
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 600;
   color: #f8fafc;
   white-space: nowrap;
-  box-shadow: 0 8px 22px rgba(4, 9, 18, 0.55);
+  box-shadow: 0 10px 26px rgba(4, 9, 18, 0.65);
 }
 
 /* Clean high-contrast range scrubber */

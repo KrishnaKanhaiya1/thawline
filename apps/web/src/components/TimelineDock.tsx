@@ -55,37 +55,37 @@ export function TimelineDock({
   const isFreezeDay = payload?.weather.frostRisk === 'HIGH';
   const rawCount = payload ? countShadedAtSlot(payload, slotIndex).inShadeCount : 0;
 
-  // Brief ~220ms eased counter smoothing on corridor/speed changes (instant during scrub)
+  // Snap immediately on corridor switch (never lag stale count from previous corridor!)
   const [displayCount, setDisplayCount] = useState(rawCount);
   const prevCorridorRef = useRef<string | null>(null);
   useEffect(() => {
     const id = payload?.corridorId ?? null;
-    if (prevCorridorRef.current === id) {
+    if (prevCorridorRef.current !== id) {
+      prevCorridorRef.current = id;
       setDisplayCount(rawCount);
       return;
     }
-    prevCorridorRef.current = id;
-    const from = displayCount;
-    const t0 = performance.now();
-    let raf = 0;
-    const tick = (now: number) => {
-      const p = Math.min(1, (now - t0) / 220);
-      setDisplayCount(Math.round(from + (rawCount - from) * (1 - Math.pow(1 - p, 2))));
-      if (p < 1) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setDisplayCount(rawCount);
   }, [rawCount, payload?.corridorId]);
 
   if (payload && payload.points.length > 1) {
     const pts: string[] = [];
-    const total = payload.points.length;
+    const totalKm = Math.max(0.01, payload.points[payload.points.length - 1]?.km ?? 1);
     for (let s = 0; s < payload.timeSlots.length; s++) {
       const m = parseTimeToMinutes(payload.timeSlots[s]!);
       if (m < startMin || m > endMin) continue;
-      const shaded = countShadedAtSlot(payload, s).inShadeCount;
-      pts.push(`${minToX(m).toFixed(1)},${(CHART_H - 4 - (shaded / total) * (CHART_H - 10)).toFixed(1)}`);
+      // Distance-weighted (km) shaded ratio so clustered hairpin vertices don't skew profile
+      let shadedKm = 0;
+      for (let i = 1; i < payload.points.length; i++) {
+        const a = payload.points[i - 1]!;
+        const b = payload.points[i]!;
+        const segKm = Math.max(0, b.km - a.km);
+        const aLit = a.sunlitMask[s] === '1';
+        const bLit = b.sunlitMask[s] === '1';
+        if (!aLit && !bLit) shadedKm += segKm;
+        else if (!aLit || !bLit) shadedKm += segKm * 0.5;
+      }
+      pts.push(`${minToX(m).toFixed(1)},${(CHART_H - 4 - (shadedKm / totalKm) * (CHART_H - 10)).toFixed(1)}`);
     }
     if (pts.length > 1) {
       shadeLineD = `M ${pts.join(' L ')}`;

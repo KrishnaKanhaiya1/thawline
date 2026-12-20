@@ -36,6 +36,8 @@ interface MountainMapProps {
   flyTarget: { lat: number; lon: number; seq: number } | null;
   driveVehicle: InterpolatedVehicle | null;
   driveIsIcy: boolean;
+  isSwitchingCorridor: boolean;
+  onSwitchingSettled: () => void;
   onMapReadyChange?: (ready: boolean) => void;
 }
 
@@ -75,6 +77,8 @@ export function MountainMap({
   flyTarget,
   driveVehicle,
   driveIsIcy,
+  isSwitchingCorridor,
+  onSwitchingSettled,
   onMapReadyChange,
 }: MountainMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -98,12 +102,16 @@ export function MountainMap({
   const lastFitCorridorRef = useRef<string | null>(null);
   const onSelectPointRef = useRef(onSelectPoint);
   const onMapReadyRef = useRef(onMapReadyChange);
+  const onSwitchingSettledRef = useRef(onSwitchingSettled);
+  const isSwitchingRef = useRef(isSwitchingCorridor);
   const payloadRef = useRef(payload);
   const slotRef = useRef(slotIndex);
   const dashPhaseRef = useRef(0);
 
   onSelectPointRef.current = onSelectPoint;
   onMapReadyRef.current = onMapReadyChange;
+  onSwitchingSettledRef.current = onSwitchingSettled;
+  isSwitchingRef.current = isSwitchingCorridor;
   payloadRef.current = payload;
   slotRef.current = slotIndex;
 
@@ -259,6 +267,18 @@ export function MountainMap({
               'line-opacity': 0.99,
             },
           },
+          // Layer 3b: Dedicated Ice-Blue overlay so round Solar-Gold line caps NEVER occlude icy stretches
+          {
+            id: 'corridor-core-icy',
+            type: 'line',
+            source: 'routeIcy',
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: {
+              'line-color': '#38D4FF',
+              'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4.5, 14, 6],
+              'line-opacity': 0.99,
+            },
+          },
           // Layer 4: Frost shimmer overlay exclusively on ICY_SHADE stretches
           {
             id: 'corridor-icy-shimmer',
@@ -306,6 +326,10 @@ export function MountainMap({
       }
 
       map.on('mousemove', 'corridor-hit-points', (ev) => {
+        if (isSwitchingRef.current) {
+          setHoverTip(null);
+          return;
+        }
         map.getCanvas().style.cursor = 'pointer';
         const idx = ev.features?.[0]?.properties?.index;
         const p = payloadRef.current;
@@ -416,8 +440,12 @@ export function MountainMap({
     }
   }, [mapReady, payload, slotIndex, severeFreeze]);
 
-  // Clean Corridor Switch Curtain gated by MapLibre `idle` event (hard 1100ms ceiling)
-  // NOTE: Uses payloadRef (NOT payload in deps) so background refetches NEVER strand the curtain open!
+  // Clear any active hover tooltip immediately when switching corridors
+  useEffect(() => {
+    if (isSwitchingCorridor) setHoverTip(null);
+  }, [isSwitchingCorridor, meta.id]);
+
+  // Clean Corridor Switch Curtain gated by `map.isStyleLoaded() && map.areTilesLoaded()` on `idle` (hard 1500ms ceiling)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -448,6 +476,7 @@ export function MountainMap({
         maxZoom: 12.6,
         duration: 0,
       });
+      onSwitchingSettledRef.current();
       return;
     }
 
@@ -460,11 +489,19 @@ export function MountainMap({
         clearTimeout(curtainTimerRef.current);
         curtainTimerRef.current = null;
       }
+      map.off('idle', onIdleCheck);
       setSwitchCurtain((prev) => ({ ...prev, visible: false }));
+      onSwitchingSettledRef.current();
     };
 
-    curtainTimerRef.current = setTimeout(closeCurtain, 1050);
-    map.once('idle', closeCurtain);
+    const onIdleCheck = () => {
+      if (map.isStyleLoaded() && map.areTilesLoaded()) {
+        closeCurtain();
+      }
+    };
+
+    curtainTimerRef.current = setTimeout(closeCurtain, 1500);
+    map.on('idle', onIdleCheck);
 
     map.fitBounds(bounds, {
       padding: responsivePadding(),
@@ -760,17 +797,17 @@ export function MountainMap({
       {/* Clean frosted obsidian corridor-switch curtain (z-20: map only, HUD stays sharp above!) */}
       <div
         aria-hidden
-        className={`pointer-events-none fixed inset-0 z-20 flex items-center justify-center bg-[#070B12]/72 backdrop-blur-md transition-opacity duration-300 ${
-          switchCurtain.visible ? 'opacity-100' : 'opacity-0'
+        className={`pointer-events-none fixed inset-0 z-20 flex items-center justify-center bg-[#070B12]/78 backdrop-blur-md transition-opacity duration-[250ms] ${
+          switchCurtain.visible || isSwitchingCorridor ? 'opacity-100' : 'opacity-0'
         }`}
       >
         <div className="alpine-pill rounded-full px-4 py-2 text-[13px] font-medium text-slate-100">
-          {switchCurtain.label}
+          {switchCurtain.label || `Loading ${meta.routeLabel}…`}
         </div>
       </div>
 
-      {/* Sleek custom hover tooltip over highway bends (zero raw HTML title=!) */}
-      {hoverTip && !driveVehicle && (
+      {/* Sleek custom hover tooltip over highway bends (suppressed during corridor switch!) */}
+      {hoverTip && !driveVehicle && !isSwitchingCorridor && !switchCurtain.visible && (
         <div
           className="alpine-glass pointer-events-none fixed z-30 flex flex-col gap-0.5 rounded-xl px-3 py-2 text-[12px] shadow-xl"
           style={{

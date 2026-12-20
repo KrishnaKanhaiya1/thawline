@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertCircle, ArrowRight, CheckCircle2, RefreshCw } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { CORRIDOR_LIST, CORRIDOR_META_MAP, type CorridorId } from '@/lib/corridors';
 import { fetchCorridorData, prefetchCorridor, readCachedCorridor } from '@/lib/api';
 import type { CorridorFetchResult, CorridorPoint } from '@/lib/schema';
@@ -39,6 +39,8 @@ interface DriveIntercept {
 interface DriveSession {
   active: boolean;
   departMin: number;
+  /** Isolated simulation clock — NEVER overwrites user's pre-drive `currentMinutes`! */
+  simMinutes: number;
   intercept: DriveIntercept | null;
   completedClean: boolean;
   vehicle: InterpolatedVehicle | null;
@@ -48,6 +50,7 @@ interface DriveSession {
 const INITIAL_DRIVE: DriveSession = {
   active: false,
   departMin: 8 * 60 + 30,
+  simMinutes: 8 * 60 + 30,
   intercept: null,
   completedClean: false,
   vehicle: null,
@@ -67,12 +70,14 @@ export function ThawLineApp() {
 
   const [activeCorridor, setActiveCorridor] = useState<CorridorFetchResult | null>(null);
   const [fetchingDate, setFetchingDate] = useState<boolean>(false);
+  const [isSwitchingCorridor, setIsSwitchingCorridor] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const [introKey, setIntroKey] = useState<number>(0);
   const [showIntro, setShowIntro] = useState<boolean>(true);
   const [mapReady, setMapReady] = useState<boolean>(false);
 
+  // User's chosen clock (never mutated by Test Drive runs!)
   const [currentMinutes, setCurrentMinutes] = useState<number>(8 * 60 + 30);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
@@ -92,7 +97,8 @@ export function ThawLineApp() {
   const playRafRef = useRef<number | null>(null);
   const driveRafRef = useRef<number | null>(null);
   const reqTokenRef = useRef(0);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevCorridorRef = useRef<CorridorId>('manali-atal-tunnel');
+  const urlSpeedAppliedRef = useRef(false);
 
   // Hydrate URL share params (?corridor=...&date=...&speed=...) once on mount
   useEffect(() => {
@@ -101,9 +107,15 @@ export function ThawLineApp() {
     const c = params.get('corridor');
     const d = params.get('date');
     const s = Number(params.get('speed'));
-    if (isCorridorId(c)) setCorridorId(c);
+    if (isCorridorId(c)) {
+      prevCorridorRef.current = c;
+      setCorridorId(c);
+    }
     if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) setSelectedDate(d);
-    if ([20, 25, 35, 45].includes(s)) setSpeedKmh(s);
+    if ([20, 25, 35, 45].includes(s)) {
+      urlSpeedAppliedRef.current = true;
+      setSpeedKmh(s);
+    }
   }, []);
 
   const stopLoops = useCallback(() => {
@@ -115,17 +127,22 @@ export function ThawLineApp() {
       cancelAnimationFrame(driveRafRef.current);
       driveRafRef.current = null;
     }
-    if (toastTimerRef.current !== null) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
+  }, []);
+
+  const clearDriveState = useCallback(() => {
+    if (driveRafRef.current !== null) {
+      cancelAnimationFrame(driveRafRef.current);
+      driveRafRef.current = null;
     }
+    setDrive(INITIAL_DRIVE);
   }, []);
 
   const handleIntroDone = useCallback(() => setShowIntro(false), []);
+  const handleSwitchingSettled = useCallback(() => setIsSwitchingCorridor(false), []);
 
-  // Only reset speed to corridor default when user switches to a different date? No, keep exact date!
+  // Only reset speed to corridor default when `corridorId` actually changes — NEVER on date changes!
   const loadCorridor = useCallback(
-    async (id: CorridorId, dateIso: string) => {
+    async (id: CorridorId, dateIso: string, corridorChanged: boolean) => {
       stopLoops();
       setIsPlaying(false);
       setDrive(INITIAL_DRIVE);
@@ -133,13 +150,21 @@ export function ThawLineApp() {
       setError(null);
 
       const token = ++reqTokenRef.current;
+      const defaultSpd = CORRIDOR_META_MAP[id].defaultSpeedKmh;
+      const targetSpd = corridorChanged && !urlSpeedAppliedRef.current ? defaultSpd : speedKmh;
+      if (corridorChanged && !urlSpeedAppliedRef.current) {
+        setSpeedKmh(defaultSpd);
+      }
+      if (corridorChanged) {
+        urlSpeedAppliedRef.current = false;
+      }
+
       const cached = readCachedCorridor(id, dateIso);
       if (cached) {
         setActiveCorridor(cached);
-        const spd = Math.round(cached.payload.recommendation.speedKmh);
-        setSpeedKmh(spd);
-        // Smart morning shadow split so every corridor opens dramatically Ice-Blue -> Solar-Gold
-        setCurrentMinutes(computeSmartOpeningMinutes(cached.payload, spd));
+        if (corridorChanged) {
+          setCurrentMinutes(computeSmartOpeningMinutes(cached.payload, targetSpd));
+        }
         setFetchingDate(false);
       } else {
         setFetchingDate(true);
@@ -149,10 +174,8 @@ export function ThawLineApp() {
         const fresh = await fetchCorridorData(id, dateIso);
         if (reqTokenRef.current !== token) return;
         setActiveCorridor(fresh);
-        if (!cached) {
-          const spd = Math.round(fresh.payload.recommendation.speedKmh);
-          setSpeedKmh(spd);
-          setCurrentMinutes(computeSmartOpeningMinutes(fresh.payload, spd));
+        if (!cached && corridorChanged) {
+          setCurrentMinutes(computeSmartOpeningMinutes(fresh.payload, targetSpd));
         }
       } catch (e) {
         if (reqTokenRef.current !== token) return;
@@ -165,18 +188,37 @@ export function ThawLineApp() {
         }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [stopLoops],
   );
 
-  // Load active corridor + silently prefetch the other 2 corridors immediately
+  // Trigger corridor load & background prefetch
   useEffect(() => {
-    void loadCorridor(corridorId, selectedDate);
+    const corridorChanged = prevCorridorRef.current !== corridorId;
+    prevCorridorRef.current = corridorId;
+    void loadCorridor(corridorId, selectedDate, corridorChanged);
     for (const c of CORRIDOR_LIST) {
       if (c.id !== corridorId) {
         prefetchCorridor(c.id, selectedDate);
       }
     }
   }, [corridorId, selectedDate, loadCorridor]);
+
+  // Synchronous corridor tab switch: cancel active drive/playback, clear banner/puck, raise curtain FIRST
+  const handleSelectCorridor = useCallback(
+    (id: CorridorId) => {
+      if (id === corridorId) return;
+      stopLoops();
+      setIsPlaying(false);
+      setDrive(INITIAL_DRIVE);
+      setSelectedPointIndex(null);
+      setError(null);
+      setIsSwitchingCorridor(true);
+      setCameraPreset({ preset: 'valley', seq: 0 });
+      setCorridorId(id);
+    },
+    [corridorId, stopLoops],
+  );
 
   // Auto-dismiss transient error toast after 3.5s
   useEffect(() => {
@@ -190,6 +232,12 @@ export function ThawLineApp() {
   const telemetry =
     activeCorridor?.payload.corridorId === corridorId ? activeCorridor.telemetry : null;
 
+  // Isolated display clock: while a drive is active or showing its result, view `drive.simMinutes`
+  const displayMinutes =
+    drive.active || drive.intercept !== null || drive.completedClean
+      ? drive.simMinutes
+      : currentMinutes;
+
   const optimization = useMemo(
     () => (payload ? computeDepartureForSpeed(payload, speedKmh) : null),
     [payload, speedKmh],
@@ -201,7 +249,6 @@ export function ThawLineApp() {
     if (idx !== null && idx !== undefined) {
       return payload.points.find((p) => p.index === idx) ?? null;
     }
-    // Fallback: latest-clearing shaded bend (never the final polyline index!)
     let latest: CorridorPoint | null = null;
     let latestMin = -1;
     for (const p of payload.points) {
@@ -254,8 +301,8 @@ export function ThawLineApp() {
   }, [payload, pipPoint]);
 
   const slotIndex = useMemo(
-    () => (payload ? getSlotIndexForMinutes(payload.timeSlots, currentMinutes) : 0),
-    [payload, currentMinutes],
+    () => (payload ? getSlotIndexForMinutes(payload.timeSlots, displayMinutes) : 0),
+    [payload, displayMinutes],
   );
 
   const currentClearableShadedCount = useMemo(
@@ -304,6 +351,7 @@ export function ThawLineApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
 
+  // Isolated Test Drive simulator: never mutates user's pre-drive `currentMinutes`!
   const launchDrive = useCallback(
     (departMin: number) => {
       if (!payload) return;
@@ -313,7 +361,7 @@ export function ThawLineApp() {
 
       const totalKm = payload.points[payload.points.length - 1]?.km ?? 10;
       const totalDriveSimMin = (totalKm / Math.max(5, speedKmh)) * 60;
-      const animDurationMs = 7400;
+      const animDurationMs = 7000;
       const startTs = performance.now();
 
       const firstSlotMin = parseTimeToMinutes(payload.timeSlots[0] ?? '06:00');
@@ -321,11 +369,13 @@ export function ThawLineApp() {
         payload.timeSlots[payload.timeSlots.length - 1] ?? '16:30',
       );
       let firstIntercept: DriveIntercept | null = null;
+      const clampedStart = Math.max(firstSlotMin, Math.min(lastSlotMin, departMin));
 
-      setCurrentMinutes(Math.max(firstSlotMin, Math.min(lastSlotMin, departMin)));
+      // Immediately clear previous banner/puck and seed isolated simMinutes
       setDrive({
         active: true,
-        departMin,
+        departMin: clampedStart,
+        simMinutes: clampedStart,
         intercept: null,
         completedClean: false,
         vehicle: interpolateCorridorAtKm(payload.points, 0),
@@ -360,10 +410,10 @@ export function ThawLineApp() {
         const showIntercept =
           firstIntercept && (elapsedMs >= 420 || km >= 0.45 || frac >= 1) ? firstIntercept : null;
 
-        setCurrentMinutes(Math.round(clockMin));
         setDrive({
           active: frac < 1,
-          departMin,
+          departMin: clampedStart,
+          simMinutes: Math.round(clockMin),
           intercept: showIntercept,
           completedClean: frac >= 1 && firstIntercept === null,
           vehicle: veh,
@@ -382,25 +432,35 @@ export function ThawLineApp() {
     [payload, speedKmh, stopLoops],
   );
 
+  // Always launch from pre-drive `currentMinutes` (never cascades from previous arrival clock!)
   const handleToggleDrive = useCallback(() => {
     if (drive.active) {
-      stopLoops();
-      setDrive(INITIAL_DRIVE);
+      clearDriveState();
     } else {
       launchDrive(currentMinutes);
     }
-  }, [drive.active, stopLoops, launchDrive, currentMinutes]);
+  }, [drive.active, clearDriveState, launchDrive, currentMinutes]);
 
   const handleScrubMinutes = useCallback(
     (m: number) => {
       if (isPlaying) setIsPlaying(false);
-      if (drive.active) {
-        stopLoops();
-        setDrive(INITIAL_DRIVE);
+      // Dismiss any active or completed drive banner on manual slider scrub
+      if (drive.active || drive.intercept || drive.completedClean) {
+        clearDriveState();
       }
       setCurrentMinutes(m);
     },
-    [isPlaying, drive.active, stopLoops],
+    [isPlaying, drive.active, drive.intercept, drive.completedClean, clearDriveState],
+  );
+
+  const handleSelectCamera = useCallback(
+    (preset: CameraPreset) => {
+      if (preset === 'orbit') {
+        clearDriveState();
+      }
+      setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }));
+    },
+    [clearDriveState],
   );
 
   const handleInspectBottleneck = useCallback(() => {
@@ -424,10 +484,7 @@ export function ThawLineApp() {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (ev.code === 'Space') {
         ev.preventDefault();
-        if (drive.active) {
-          stopLoops();
-          setDrive(INITIAL_DRIVE);
-        }
+        clearDriveState();
         setIsPlaying((p) => !p);
       } else if (ev.key === 'Escape') {
         setSelectedPointIndex(null);
@@ -437,19 +494,19 @@ export function ThawLineApp() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showIntro, drive.active, stopLoops]);
+  }, [showIntro, clearDriveState]);
 
   const leaveMin = optimization?.recommendedDepartureMin ?? null;
   const leave12 = optimization?.recommendedDeparture12 ?? null;
+  const showBanner = Boolean(drive.intercept || drive.completedClean);
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#090D14]">
-      {/* Live preloading 3D map underneath intro */}
       <MountainMap
         meta={meta}
         payload={payload}
         slotIndex={slotIndex}
-        currentMinutes={currentMinutes}
+        currentMinutes={displayMinutes}
         dateIso={selectedDate}
         bottleneckPoint={bottleneckPoint}
         selectedPointIndex={selectedPointIndex}
@@ -458,6 +515,8 @@ export function ThawLineApp() {
         flyTarget={flyTarget}
         driveVehicle={drive.vehicle}
         driveIsIcy={drive.currentlyIcy}
+        isSwitchingCorridor={isSwitchingCorridor}
+        onSwitchingSettled={handleSwitchingSettled}
         onMapReadyChange={setMapReady}
       />
 
@@ -465,23 +524,22 @@ export function ThawLineApp() {
       <HeroDirective
         corridorId={corridorId}
         meta={meta}
-        onSelectCorridor={(id) => {
-          setCorridorId(id);
-          setCameraPreset({ preset: 'valley', seq: 0 });
-        }}
+        onSelectCorridor={handleSelectCorridor}
         selectedDate={selectedDate}
-        onSelectDate={setSelectedDate}
+        onSelectDate={(d) => {
+          clearDriveState();
+          setSelectedDate(d);
+        }}
         speedKmh={speedKmh}
         onSelectSpeed={(sp) => {
-          stopLoops();
-          setDrive(INITIAL_DRIVE);
+          clearDriveState();
           setSpeedKmh(sp);
         }}
         payload={payload}
         telemetry={telemetry}
         optimization={optimization}
         bottleneckPoint={bottleneckPoint}
-        currentMinutes={currentMinutes}
+        currentMinutes={displayMinutes}
         currentClearableShadedCount={currentClearableShadedCount}
         fetchingDate={fetchingDate}
         onOpenPhoneCard={() => setPhoneCardOpen(true)}
@@ -493,21 +551,22 @@ export function ThawLineApp() {
         }}
       />
 
-      {/* Surface 2: Right Rail (Ridge Shadow Check + Bend Inspector cleanly >= 16px above dock) */}
+      {/* Surface 2: Right Rail (Ridge Shadow Check + Bend Inspector) */}
       <div className="pointer-events-none fixed bottom-[178px] right-4 top-4 z-30 hidden w-[288px] flex-col gap-2.5 sm:right-6 sm:top-5 sm:flex">
         <RidgeShadowCard
           point={pipPoint}
+          slotIndex={slotIndex}
           dateIso={selectedDate}
-          currentMinutes={currentMinutes}
+          currentMinutes={displayMinutes}
           horizon={horizon}
-          horizonLoading={horizonLoading}
+          horizonLoading={horizonLoading || isSwitchingCorridor}
           isBottleneck={isPipBottleneck}
           compact={Boolean(selectedPoint)}
         />
         <HairpinInspector
           point={selectedPoint}
           payload={payload}
-          currentMinutes={currentMinutes}
+          currentMinutes={displayMinutes}
           isBottleneck={Boolean(
             selectedPoint && bottleneckPoint && selectedPoint.index === bottleneckPoint.index,
           )}
@@ -522,7 +581,7 @@ export function ThawLineApp() {
         <HairpinInspector
           point={selectedPoint}
           payload={payload}
-          currentMinutes={currentMinutes}
+          currentMinutes={displayMinutes}
           isBottleneck={Boolean(
             selectedPoint && bottleneckPoint && selectedPoint.index === bottleneckPoint.index,
           )}
@@ -532,17 +591,18 @@ export function ThawLineApp() {
         />
       </div>
 
-      {/* Test Drive Banner (anchored cleanly above dock) */}
+      {/* Test Drive Banner with crisp × dismiss button */}
       <div className="pointer-events-none fixed bottom-[238px] left-0 right-0 z-30 flex justify-center px-3 sm:bottom-[170px]">
         <AnimatePresence>
-          {(drive.intercept || drive.completedClean) && (
+          {showBanner && (
             <motion.div
               key="test-drive-banner"
+              data-testid="drive-banner"
               initial={{ opacity: 0, y: 12, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.98 }}
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-              className={`alpine-glass pointer-events-auto flex max-w-[min(780px,calc(100vw-24px))] flex-wrap items-center justify-center gap-3 rounded-2xl border px-4 py-2.5 text-[13px] sm:rounded-full ${
+              className={`alpine-glass pointer-events-auto flex max-w-[min(800px,calc(100vw-24px))] flex-wrap items-center justify-center gap-3 rounded-2xl border px-4 py-2.5 text-[13px] sm:rounded-full ${
                 drive.intercept && drive.intercept.clearsAt !== null
                   ? 'border-ice/55'
                   : 'border-sun/55'
@@ -617,6 +677,15 @@ export function ThawLineApp() {
                   </button>
                 </>
               )}
+
+              <button
+                type="button"
+                aria-label="Dismiss drive summary"
+                onClick={clearDriveState}
+                className="ml-0.5 rounded-full border border-white/15 bg-white/[0.08] p-1 text-slate-200 transition hover:bg-white/[0.18] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </motion.div>
           )}
         </AnimatePresence>
@@ -629,7 +698,7 @@ export function ThawLineApp() {
           <span>{error}</span>
           <button
             type="button"
-            onClick={() => void loadCorridor(corridorId, selectedDate)}
+            onClick={() => void loadCorridor(corridorId, selectedDate, false)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-white px-2.5 py-1 text-[12px] font-semibold text-slate-950"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -642,21 +711,18 @@ export function ThawLineApp() {
       <TimelineDock
         payload={payload}
         slotIndex={slotIndex}
-        currentMinutes={currentMinutes}
+        currentMinutes={displayMinutes}
         onScrubMinutes={handleScrubMinutes}
         isPlaying={isPlaying}
         onTogglePlay={() => {
-          if (drive.active) {
-            stopLoops();
-            setDrive(INITIAL_DRIVE);
-          }
+          clearDriveState();
           setIsPlaying((p) => !p);
         }}
         isDriving={drive.active}
         onToggleDrive={handleToggleDrive}
         sunriseMin={sunriseMin}
         optimization={optimization}
-        onSelectCamera={(preset) => setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }))}
+        onSelectCamera={handleSelectCamera}
         activeCamera={cameraPreset.preset}
       />
 
@@ -667,7 +733,7 @@ export function ThawLineApp() {
         telemetry={telemetry}
         payload={payload}
         bottleneckPoint={bottleneckPoint}
-        currentMinutes={currentMinutes}
+        currentMinutes={displayMinutes}
         selectedDate={selectedDate}
       />
       <PhoneCardModal
@@ -681,7 +747,7 @@ export function ThawLineApp() {
         speedKmh={speedKmh}
       />
 
-      {/* Flagship single-run monotonic Alpine Boot Intro Overlay */}
+      {/* Boot Intro Overlay (untouched per scope lock) */}
       {showIntro && (
         <AlpineIntroOverlay
           key={introKey}
